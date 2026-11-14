@@ -39,6 +39,8 @@
 (declare-function herdr-core-agy-browse-focused-terminal "herdr-core-agy")
 (declare-function herdr-core-agy-browse "herdr-core-agy")
 (declare-function herdr-core-agy-browse-all "herdr-core-agy")
+(declare-function herdr-core-agy-browse-rules "herdr-core-agy")
+(declare-function herdr-core-agy-artifacts-panel "herdr-core-agy")
 (declare-function herdr-core-agy-search-artifacts "herdr-core-agy")
 (declare-function project-root "project")
 (declare-function posframe-show "posframe")
