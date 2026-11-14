@@ -25,11 +25,12 @@ Native Emacs client and workspace manager for [`herdr-core`](https://herdr.dev/c
 
 ## Installation & Configuration
 
-### Option 1: `use-package` with `straight.el` (local repo)
+### Option 1: `use-package` with `straight.el` (GitHub)
 
 ```elisp
 (use-package herdr-core
-  :straight (:local-repo "~/projects/herdr-core-mode"
+  :straight (:host github
+             :repo "bunnylushington/herdr-core-mode"
              :files ("herdr-core.el" "herdr-core-agy.el"))
   :if (executable-find "hc")
   :bind (("H-c" . herdr-core-transient)
@@ -41,6 +42,8 @@ Native Emacs client and workspace manager for [`herdr-core`](https://herdr.dev/c
     (require 'herdr-core-agy))
   (global-herdr-core-mode 1))
 ```
+
+For local development against a clone, add `:local-repo "~/projects/herdr-core-mode"` inside the `:straight` recipe.
 
 ### Option 2: Plain `load-path`
 
