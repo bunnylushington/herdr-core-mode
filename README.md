@@ -1,0 +1,98 @@
+# herdr-core-mode
+
+Native Emacs client and workspace manager for [`herdr-core`](https://herdr.dev/core/) (`hc`), using Emacs itself as the window, sidebar, prompt, and tab-bar manager on top of [`ghostel`](https://github.com/dakra/ghostel).
+
+## Features
+
+- **Native per-terminal `ghostel` buffers**: Each `hc` terminal attaches in its own `*hc:<project>/<role> (<id>)*` buffer via `hc attach <id>`.
+- **Project & Agent Sidebar (`*herdr-core-sidebar*`)**: Side window grouped by project with live status icons, focus indicator, background-activity badge (`⏳`), and session titles.
+- **Real-time event stream**: Persistent `hc events --json` process with debounced UI updates and automatic reconnect, plus an optional tab-bar indicator (`herdr-core-tab-bar-indicator-mode`).
+- **Multi-line Prompt Buffer (`*herdr-core-prompt*`)**: `markdown-mode` composer with per-terminal auto-saved drafts, prompt history (`M-p`/`M-n`), and automatic extraction/clearing of in-progress TUI input.
+- **Review & Handoff**: Git-scoped code review dispatch (`herdr-core-review-changes`) and terminal-to-terminal context handoff (`herdr-core-handoff-to-terminal`).
+- **Session Resurrection**: Automatic persistence (`~/.config/herdr-core/emacs-sessions.json`) and one-command restore via `herdr-core-resurrect`.
+- **Pluggable Antigravity (`agy`) Backend (`herdr-core-agy.el`)**: Resolves `agy` conversation UUIDs, displays titles/artifact counts, provides `*herdr-core-artifacts*` (`tabulated-list-mode`) and a workspace/global `GEMINI.md` / `AGENTS.md` rule browser.
+
+## Requirements
+
+- **Emacs**: 29.1 or newer (`seq` >= 2.24, `transient` >= 0.4.0)
+- **CLI**: `hc` (`herdr-core`) installed and in `PATH`
+- **Terminal**: [`ghostel`](https://github.com/dakra/ghostel)
+- **Optional**:
+  - `agy` (Antigravity CLI) for `herdr-core-agy`
+  - `posframe` for `herdr-core-status-posframe`
+  - `markdown-mode` for `*herdr-core-prompt*`
+  - `consult` + `rg` for `herdr-core-agy-search-artifacts`
+
+## Installation & Configuration
+
+### Option 1: `use-package` with `straight.el` (local repo)
+
+```elisp
+(use-package herdr-core
+  :straight (:local-repo "~/projects/herdr-core-mode"
+             :files ("herdr-core.el" "herdr-core-agy.el"))
+  :if (executable-find "hc")
+  :bind (("H-c" . herdr-core-transient)
+         ("H-j" . herdr-core-focus-agent)
+         ("H-s" . herdr-core-toggle-sidebar-focus)
+         ("H-g" . herdr-core-prompt-open))
+  :config
+  (when (executable-find "agy")
+    (require 'herdr-core-agy))
+  (global-herdr-core-mode 1))
+```
+
+### Option 2: Plain `load-path`
+
+```elisp
+(add-to-list 'load-path (expand-file-name "~/projects/herdr-core-mode"))
+(when (executable-find "hc")
+  (require 'herdr-core)
+  (when (executable-find "agy")
+    (require 'herdr-core-agy))
+  (global-herdr-core-mode 1)
+  (global-set-key (kbd "H-c") #'herdr-core-transient)
+  (global-set-key (kbd "H-j") #'herdr-core-focus-agent)
+  (global-set-key (kbd "H-s") #'herdr-core-toggle-sidebar-focus)
+  (global-set-key (kbd "H-g") #'herdr-core-prompt-open))
+```
+
+### Key Customizations
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `herdr-core-executable` | `"hc"` | Path or name of the `hc` CLI executable |
+| `herdr-core-use-separate-frame` | `nil` | Open Command Center in a dedicated frame |
+| `herdr-core-sidebar-width` | `32` | Target width of `*herdr-core-sidebar*` |
+| `herdr-core-auto-align-on-tab-select` | `nil` | Auto-align project terminal on `tab-bar` switch |
+| `herdr-core-prompt-draft-file` | `~/.emacs.d/herdr-core-prompt-draft.md` | Base path for per-terminal prompt drafts |
+| `herdr-core-sessions-file` | `~/.config/herdr-core/emacs-sessions.json` | Session persistence path for `herdr-core-resurrect` |
+
+## Default Keybindings
+
+- **Global (`herdr-core-mode`, prefix `C-c H`)**:
+  - `C-c H t` — `herdr-core-toggle`
+  - `C-c H f` — `herdr-core-focus-agent`
+  - `C-c H c` — `herdr-core-create-space`
+  - `C-c H r` — `herdr-core-rename-focused-agent`
+  - `C-c H q` / `C-c H ?` — `herdr-core-quick-prompt` / `herdr-core-query-at-point`
+  - `C-c H w` / `C-c H >` — `herdr-core-review-changes` / `herdr-core-handoff-to-terminal`
+  - `C-c H s` / `C-c H p` — `herdr-core-send-region` / `herdr-core-paste`
+  - `C-c H R` — `herdr-core-resurrect`
+- **Inside `*hc:...*` terminal buffers**:
+  - `C-c C-p` — `herdr-core-prompt-open`
+  - `C-c C-s` / `M-o` — `herdr-core-toggle-sidebar-focus`
+  - `C-x n` / `C-x p` — next / previous session
+  - `C-x 3` / `C-x 2` — split & spawn sibling terminal
+  - `C-x k` — kill terminal
+- **Inside `*herdr-core-sidebar*`**:
+  - `RET` / `l` / `SPC` — visit / preview terminal
+  - `n` / `c` / `+` — create space; `r` — rename role; `x` / `d` — kill
+  - `p` / `a` / `A` — browse terminal / project / all artifacts
+  - `u` — browse `GEMINI.md` / `AGENTS.md` rules; `R` — resurrect sessions
+
+## Running Tests
+
+```bash
+emacs -Q --batch -L . -l test/herdr-core-test.el -f ert-run-tests-batch-and-exit
+```
