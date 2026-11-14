@@ -88,6 +88,11 @@ The frame is named \"Herdr Core Command Center\"."
   :type 'boolean
   :group 'herdr-core)
 
+(defcustom herdr-core-sidebar-show-branch t
+  "If non-nil, display each terminal's Git branch in `*herdr-core-sidebar*'."
+  :type 'boolean
+  :group 'herdr-core)
+
 (defcustom herdr-core-auto-align-on-tab-select nil
   "If non-nil, automatically align/focus project terminals when selecting tabs."
   :type 'boolean
@@ -993,6 +998,9 @@ DIRECTION-LABEL is used in the status message (e.g. \"right\" or \"bottom\")."
                        (info (herdr-core--terminal-display-info full))
                        (disp (plist-get info :display-name))
                        (topic (plist-get info :session-title))
+                       (branch (and herdr-core-sidebar-show-branch
+                                    (herdr-core--git-branch
+                                     (herdr-core--terminal-cwd full))))
                        (line-start (point)))
                   (insert (format "  %s %s%s\n"
                                   (propertize icon 'face face)
@@ -1003,6 +1011,9 @@ DIRECTION-LABEL is used in the status message (e.g. \"right\" or \"bottom\")."
                                               'face (if focused 'bold 'default)
                                               'herdr-core-disp-label t)))
                   (put-text-property line-start (1- (point)) 'herdr-core-entry-head addr)
+                  (when branch
+                    (insert (propertize (format "     ⎇ %s\n" branch)
+                                        'face 'font-lock-constant-face)))
                   (when topic
                     (insert (propertize (format "     %s\n" topic)
                                         'face 'font-lock-doc-face)))
@@ -1010,7 +1021,9 @@ DIRECTION-LABEL is used in the status message (e.g. \"right\" or \"bottom\")."
                    line-start (point)
                    `(herdr-core-address ,addr
                      herdr-core-project ,proj
-                     help-echo ,(format "RET / mouse-1: Focus %s | up/down: Switch session" addr)))
+                     help-echo ,(format "RET / mouse-1: Focus %s%s | up/down: Switch session"
+                                        addr
+                                        (if branch (format " [%s]" branch) ""))))
                   ;; Exclude trailing newline so adjacent entries don't merge `mouse-face'.
                   (put-text-property line-start (1- (point)) 'mouse-face 'highlight)))
               (insert "\n")))))
@@ -1680,16 +1693,28 @@ Uses LABEL, CWD, and optional AGENT-NAME."
 (defvar herdr-core--review-target-alist nil
   "Alist mapping source terminal IDs to their last-used reviewer terminal ID.")
 
+(defvar herdr-core--git-branch-cache (make-hash-table :test #'equal)
+  "Cache mapping directory path -> `(TIMESTAMP . BRANCH)' for 5 seconds.")
+
 (defun herdr-core--git-branch (dir)
   "Return the current Git branch name in DIR, or nil."
   (when (and dir (file-directory-p dir))
-    (let ((default-directory dir))
-      (with-temp-buffer
-        (when (zerop (call-process "git" nil t nil "rev-parse" "--abbrev-ref" "HEAD"))
-          (let ((br (string-trim (buffer-string))))
-            (and (not (string-empty-p br))
-                 (not (string= br "HEAD"))
-                 br)))))))
+    (let* ((norm (directory-file-name (expand-file-name dir)))
+           (cached (gethash norm herdr-core--git-branch-cache))
+           (now (float-time)))
+      (if (and cached (< (- now (car cached)) 5.0))
+          (cdr cached)
+        (let* ((default-directory dir)
+               (branch
+                (with-temp-buffer
+                  (when (zerop (call-process "git" nil t nil
+                                             "rev-parse" "--abbrev-ref" "HEAD"))
+                    (let ((br (string-trim (buffer-string))))
+                      (and (not (string-empty-p br))
+                           (not (string= br "HEAD"))
+                           br))))))
+          (puthash norm (cons now branch) herdr-core--git-branch-cache)
+          branch)))))
 
 (defun herdr-core--review-terminal-name (proj-name source-term branch)
   "Return `(ROLE . NAME)' for a newly spawned reviewer terminal."

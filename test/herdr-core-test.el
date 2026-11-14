@@ -369,5 +369,29 @@
              (lambda (sym) (not (eq sym 'consult-ripgrep)))))
     (should-error (herdr-core-agy-search-artifacts) :type 'user-error)))
 
+(ert-deftest herdr-core-test-sidebar-renders-git-branch ()
+  "Verify `*herdr-core-sidebar*' renders each terminal's Git branch when enabled."
+  (let ((terms '(((address . "t1")
+                  (name . "dev")
+                  (agent . "agy")
+                  (cwd . "/tmp/my-repo")
+                  (state . "live")
+                  (status . "idle")
+                  (labels . ((project . "my-repo")
+                             (role . "developer"))))))
+        (herdr-core-sidebar-show-branch t)
+        (herdr-core--focused-terminal-id "t1"))
+    (cl-letf (((symbol-function 'herdr-core-agy-get-terminal-title) (lambda (_term) nil))
+              ((symbol-function 'herdr-core--git-branch)
+               (lambda (dir) (when (string= dir "/tmp/my-repo") "feat/sidebar-branch"))))
+      (with-temp-buffer
+        (herdr-core-sidebar-mode)
+        (herdr-core--render-sidebar-buffer (current-buffer) terms)
+        (let ((content (buffer-string)))
+          (should (string-match-p "⎇ feat/sidebar-branch" content))
+          (goto-char (point-min))
+          (search-forward "feat/sidebar-branch")
+          (should (equal (get-text-property (point) 'herdr-core-address) "t1")))))))
+
 (provide 'herdr-core-test)
 ;;; herdr-core-test.el ends here
