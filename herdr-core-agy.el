@@ -115,25 +115,40 @@ Return a plist `(:summary STR :updated-at STR :mtime FLOAT)'."
        (let ((ext (downcase (or (file-name-extension filename) ""))))
          (member ext herdr-core-agy-asset-extensions))))
 
+(defun herdr-core-agy--short-id (session-id)
+  "Return up to the first 8 characters of SESSION-ID."
+  (if (and (stringp session-id) (not (string-empty-p session-id)))
+      (substring session-id 0 (min 8 (length session-id)))
+    "?"))
+
+(defun herdr-core-agy--valid-session-id-p (session-id)
+  "Return non-nil if SESSION-ID is a safe single path component."
+  (and (stringp session-id)
+       (not (string-empty-p session-id))
+       (not (string-match-p "[/\\\\]" session-id))
+       (not (string= session-id "."))
+       (not (string= session-id ".."))))
+
 (defun herdr-core-agy-get-artifacts (session-id &optional include-scratch-p)
   "List user-facing artifact relative filenames for SESSION-ID."
-  (let ((session-dir (expand-file-name (concat "brain/" session-id) herdr-core-agy-base-dir))
-        (results nil))
-    (when (file-directory-p session-dir)
-      (dolist (file (directory-files session-dir nil "^[^.]"))
-        (let ((full (expand-file-name file session-dir)))
-          (when (and (file-regular-p full)
-                     (herdr-core-agy--asset-file-p file))
-            (push file results))))
-      (when include-scratch-p
-        (let ((scratch-dir (expand-file-name "scratch" session-dir)))
-          (when (file-directory-p scratch-dir)
-            (dolist (file (directory-files scratch-dir nil "^[^.]"))
-              (let ((full (expand-file-name file scratch-dir)))
-                (when (and (file-regular-p full)
-                           (not (string-suffix-p ".metadata.json" file)))
-                  (push (concat "scratch/" file) results))))))))
-    (nreverse results)))
+  (when (herdr-core-agy--valid-session-id-p session-id)
+    (let ((session-dir (expand-file-name (concat "brain/" session-id) herdr-core-agy-base-dir))
+          (results nil))
+      (when (file-directory-p session-dir)
+        (dolist (file (directory-files session-dir nil "^[^.]"))
+          (let ((full (expand-file-name file session-dir)))
+            (when (and (file-regular-p full)
+                       (herdr-core-agy--asset-file-p file))
+              (push file results))))
+        (when include-scratch-p
+          (let ((scratch-dir (expand-file-name "scratch" session-dir)))
+            (when (file-directory-p scratch-dir)
+              (dolist (file (directory-files scratch-dir nil "^[^.]"))
+                (let ((full (expand-file-name file scratch-dir)))
+                  (when (and (file-regular-p full)
+                             (not (string-suffix-p ".metadata.json" file)))
+                    (push (concat "scratch/" file) results))))))))
+      (nreverse results))))
 
 (defun herdr-core-agy--extract-md-heading (md-path)
   "Extract the first top-level `# ' heading from MD-PATH, or nil."
@@ -185,8 +200,11 @@ Return a plist `(:summary STR :updated-at STR :mtime FLOAT)'."
 (defvar herdr-core-agy--pid-session-cache (make-hash-table :test #'eql)
   "Cache mapping OS PID -> `(TIMESTAMP . SESSION-UUID)' for 5 seconds.")
 
+(defvar herdr-core-agy--pid-bg-cache (make-hash-table :test #'eql)
+  "Cache mapping OS PID -> `(TIMESTAMP . ACTIVE-P)' for 5 seconds.")
+
 (defun herdr-core-agy--resolve-session-from-pid (term)
-  "Resolve the active `agy' conversation UUID by inspecting TERM's open `.db' via `lsof'."
+  "Resolve active `agy' conversation UUID via `lsof' for TERM."
   (let* ((fg (cdr (assoc 'foreground term)))
          (pid (or (and (listp fg) (cdr (assoc 'pid fg)))
                   (cdr (assoc 'pid term)))))
@@ -232,10 +250,13 @@ Return a plist `(:summary STR :updated-at STR :mtime FLOAT)'."
                       (cdr (assoc (intern (concat norm-cwd "/")) last-convs)))))
          (and (stringp val) (not (string-empty-p val)) val))))))
 
-(defun herdr-core-agy--lookup-sqlite-title (session-id)
-  "Look up `(EXPLICIT-TITLE . PREVIEW)' for SESSION-ID in `conversation_summaries.db'."
+(defun herdr-core-agy--lookup-sqlite-info (session-id)
+  "Query title, preview, and background activity for SESSION-ID in one pass.
+Returns plist `(:title STR :preview STR :bg-active BOOL)' or nil."
   (let ((db-file (expand-file-name "conversation_summaries.db" herdr-core-agy-base-dir)))
-    (when (and (file-readable-p db-file)
+    (when (and (stringp session-id)
+               (not (string-empty-p session-id))
+               (file-readable-p db-file)
                (fboundp 'sqlite-available-p)
                (sqlite-available-p))
       (let ((db nil))
@@ -244,17 +265,32 @@ Return a plist `(:summary STR :updated-at STR :mtime FLOAT)'."
               (setq db (sqlite-open db-file))
               (let ((rows (sqlite-select
                            db
-                           "SELECT title, preview FROM conversation_summaries WHERE conversation_id = ? LIMIT 1"
-                           (list session-id))))
+                           "SELECT title, preview, COALESCE(not_fully_idle, 0),
+                                   (SELECT COUNT(*) FROM conversation_summaries
+                                    WHERE parent_conversation_id = ?
+                                      AND killed = 0
+                                      AND (status = 'CASCADE_RUN_STATUS_RUNNING' OR not_fully_idle = 1))
+                            FROM conversation_summaries
+                            WHERE conversation_id = ?
+                            LIMIT 1"
+                           (list session-id session-id))))
                 (when rows
-                  (pcase-let ((`(,title ,preview) (car rows)))
-                    (cons (and (stringp title)
-                               (not (string-empty-p (string-trim title)))
-                               (car (split-string (string-trim title) "\n" t)))
-                          (and (stringp preview)
-                               (not (string-empty-p (string-trim preview)))
-                               (car (split-string (string-trim preview) "\n" t))))))))
+                  (pcase-let ((`(,title ,preview ,not-idle ,active-children) (car rows)))
+                    (list
+                     :title (and (stringp title)
+                                 (not (string-empty-p (string-trim title)))
+                                 (car (split-string (string-trim title) "\n" t)))
+                     :preview (and (stringp preview)
+                                   (not (string-empty-p (string-trim preview)))
+                                   (car (split-string (string-trim preview) "\n" t)))
+                     :bg-active (or (and (numberp not-idle) (> not-idle 0))
+                                    (and (numberp active-children) (> active-children 0))))))))
           (when db (ignore-errors (sqlite-close db))))))))
+
+(defun herdr-core-agy--lookup-sqlite-title (session-id)
+  "Look up `(EXPLICIT-TITLE . PREVIEW)' for SESSION-ID in SQLite."
+  (when-let* ((info (herdr-core-agy--lookup-sqlite-info session-id)))
+    (cons (plist-get info :title) (plist-get info :preview))))
 
 (defun herdr-core-agy--truncate-title (title &optional max-len)
   "Truncate TITLE to MAX-LEN characters (default 30)."
@@ -266,63 +302,55 @@ Return a plist `(:summary STR :updated-at STR :mtime FLOAT)'."
 
 (defun herdr-core-agy--sqlite-bg-active-p (session-id)
   "Return non-nil if SESSION-ID has `not_fully_idle' or active child subagents."
-  (let ((db-file (expand-file-name "conversation_summaries.db" herdr-core-agy-base-dir)))
-    (when (and session-id
-               (file-readable-p db-file)
-               (fboundp 'sqlite-available-p)
-               (sqlite-available-p))
-      (let ((db nil))
-        (unwind-protect
-            (progn
-              (setq db (sqlite-open db-file))
-              (let ((rows (sqlite-select
-                           db
-                           "SELECT COALESCE((SELECT not_fully_idle FROM conversation_summaries WHERE conversation_id = ? LIMIT 1), 0),
-                                   (SELECT COUNT(*) FROM conversation_summaries
-                                    WHERE parent_conversation_id = ?
-                                      AND killed = 0
-                                      AND (status = 'CASCADE_RUN_STATUS_RUNNING' OR not_fully_idle = 1))"
-                           (list session-id session-id))))
-                (when rows
-                  (pcase-let ((`(,not-idle ,active-children) (car rows)))
-                    (or (and (numberp not-idle) (> not-idle 0))
-                        (and (numberp active-children) (> active-children 0)))))))
-          (when db (ignore-errors (sqlite-close db))))))))
+  (plist-get (herdr-core-agy--lookup-sqlite-info session-id) :bg-active))
 
 (defun herdr-core-agy--pid-bg-active-p (pid)
   "Return non-nil if PID has non-MCP child OS processes still running."
   (when (and (integerp pid) (> pid 0))
-    (let ((children (ignore-errors
-                      (process-lines "pgrep" "-P" (number-to-string pid)))))
-      (when children
-        (let ((cmds (ignore-errors
-                      (apply #'process-lines "ps" "-o" "command=" "-p" children))))
-          (seq-some (lambda (cmd)
-                      (and (not (string-empty-p (string-trim cmd)))
-                           (not (string-match-p "\\bmcp serve\\b" cmd))))
-                    cmds))))))
+    (let ((cached (gethash pid herdr-core-agy--pid-bg-cache))
+          (now (float-time)))
+      (if (and cached (< (- now (car cached)) 5.0))
+          (cdr cached)
+        (let* ((children (ignore-errors
+                           (process-lines "pgrep" "-P" (number-to-string pid))))
+               (active (and children
+                            (let ((cmds (ignore-errors
+                                          (apply #'process-lines "ps" "-o" "command=" "-p" children))))
+                              (and (seq-some (lambda (cmd)
+                                               (and (not (string-empty-p (string-trim cmd)))
+                                                    (not (string-match-p "\\bmcp serve\\b" cmd))))
+                                             cmds)
+                                   t)))))
+          (puthash pid (cons now active) herdr-core-agy--pid-bg-cache)
+          active)))))
 
-(defun herdr-core-agy--background-active-p (term session-id)
+(defun herdr-core-agy--background-active-p (term session-id &optional sqlite-bg-active)
   "Return non-nil if TERM / SESSION-ID has background agents or tasks running."
   (and herdr-core-agy-show-background-activity
        (not (string= (herdr-core--effective-status term) "working"))
-       (or (herdr-core-agy--sqlite-bg-active-p session-id)
+       (or sqlite-bg-active
+           (and (null sqlite-bg-active) (herdr-core-agy--sqlite-bg-active-p session-id))
            (herdr-core-agy--pid-bg-active-p (cdr (assoc 'pid term))))))
 
 (defun herdr-core-agy-get-terminal-title (term)
   "Return formatted conversation title + artifact/bg badges for `hc' TERM."
   (let ((session-id (herdr-core-agy--resolve-terminal-session-id term)))
     (when session-id
-      (let* ((pair (herdr-core-agy--lookup-sqlite-title session-id))
-             (explicit-title (car pair))
-             (preview (cdr pair))
+      (let* ((info (herdr-core-agy--lookup-sqlite-info session-id))
+             (explicit-title (plist-get info :title))
+             (preview (plist-get info :preview))
+             (sqlite-bg (plist-get info :bg-active))
              (artifact-summary (herdr-core-agy--first-artifact-summary session-id))
              (artifacts (herdr-core-agy-get-artifacts session-id))
              (count (length artifacts))
-             (raw-title (or explicit-title artifact-summary preview (substring session-id 0 8)))
+             (raw-title (or explicit-title artifact-summary preview
+                            (herdr-core-agy--short-id session-id)))
              (short (herdr-core-agy--truncate-title raw-title 30))
              (badge (if (> count 0) (format " (📄%d)" count) ""))
-             (bg-badge (if (herdr-core-agy--background-active-p term session-id)
+             (bg-badge (if (and herdr-core-agy-show-background-activity
+                                (not (string= (herdr-core--effective-status term) "working"))
+                                (or sqlite-bg
+                                    (herdr-core-agy--pid-bg-active-p (cdr (assoc 'pid term)))))
                            "⏳ "
                          "")))
         (concat bg-badge short badge)))))
@@ -330,7 +358,7 @@ Return a plist `(:summary STR :updated-at STR :mtime FLOAT)'."
 ;; --- Transcript Output Extraction ---
 
 (defun herdr-core-agy--extract-transcript-response (session-id)
-  "Extract the latest `PLANNER_RESPONSE' content from `transcript_full.jsonl' for SESSION-ID."
+  "Extract latest `PLANNER_RESPONSE' content from transcript for SESSION-ID."
   (let ((transcript (expand-file-name
                      (format "brain/%s/.system_generated/logs/transcript_full.jsonl" session-id)
                      herdr-core-agy-base-dir)))
@@ -379,7 +407,7 @@ Return a plist `(:summary STR :updated-at STR :mtime FLOAT)'."
 
 ;;;###autoload
 (defun herdr-core-agy-import-recent-output-to-buffer (&optional raw-p)
-  "Open the latest response from the active `herdr-core' `agy' terminal in a Markdown buffer."
+  "Open latest response from active `herdr-core' `agy' terminal in a buffer."
   (interactive "P")
   (let ((tid (herdr-core--get-active-terminal-id)))
     (if (not tid)
@@ -449,7 +477,7 @@ Return a plist `(:summary STR :updated-at STR :mtime FLOAT)'."
                                             (car (split-string (string-trim preview) "\n" t))))
                            (mtime (or (herdr-core-agy--iso-to-float-time mtime-str) 0.0)))
                       (push (list :id sid
-                                  :title (or clean-title clean-prev (substring sid 0 (min 8 (length sid))))
+                                  :title (or clean-title clean-prev (herdr-core-agy--short-id sid))
                                   :workspaces wss
                                   :workspace ws
                                   :project proj
@@ -464,7 +492,7 @@ Return a plist `(:summary STR :updated-at STR :mtime FLOAT)'."
                      (not (gethash entry seen)))
             (push (list :id entry
                         :title (or (herdr-core-agy--first-artifact-summary entry)
-                                   (substring entry 0 8))
+                                   (herdr-core-agy--short-id entry))
                         :workspaces nil
                         :workspace nil
                         :project ""
@@ -537,14 +565,12 @@ Keyword ARGS:
     (sort assets (lambda (a b) (> (plist-get a :mtime) (plist-get b :mtime))))))
 
 (defun herdr-core-artifacts--insert-banner ()
-  "Insert scope, filter, and keybinding hints at the top of `*herdr-core-artifacts*'."
+  "Insert scope, filter, and keybinding hints in `*herdr-core-artifacts*'."
   (let ((inhibit-read-only t)
         (scope-str (pcase herdr-core-artifacts--scope
                      ('terminal (format "Terminal (%s)"
-                                        (if herdr-core-artifacts--session-id
-                                            (substring herdr-core-artifacts--session-id
-                                                       0 (min 8 (length herdr-core-artifacts--session-id)))
-                                          "?")))
+                                        (herdr-core-agy--short-id
+                                         herdr-core-artifacts--session-id)))
                      ('project (format "Project (%s)"
                                        (if herdr-core-artifacts--project-root
                                            (file-name-nondirectory
@@ -791,7 +817,7 @@ Keyword ARGS:
 
 ;;;###autoload
 (defun herdr-core-agy-artifacts-panel (&optional scope session-id project-root)
-  "Open `*herdr-core-artifacts*' browser with SCOPE (`terminal', `project', or `all')."
+  "Open `*herdr-core-artifacts*' with SCOPE (`terminal', `project', or `all')."
   (interactive)
   (let ((buf (get-buffer-create "*herdr-core-artifacts*"))
         (resolved-sid session-id)
@@ -832,14 +858,14 @@ Keyword ARGS:
           (find-file (expand-file-name (car artifacts) session-dir)))
          (t
           (let ((chosen (completing-read
-                         (format "Artifact (%s): " (substring session-id 0 8))
+                         (format "Artifact (%s): " (herdr-core-agy--short-id session-id))
                          artifacts nil t)))
             (when (and chosen (not (string-empty-p chosen)))
               (find-file (expand-file-name chosen session-dir))))))))))
 
 ;;;###autoload
 (defun herdr-core-agy-browse ()
-  "Browse Antigravity artifacts for the current project in `*herdr-core-artifacts*'."
+  "Browse Antigravity artifacts for current project in `*herdr-core-artifacts*'."
   (interactive)
   (let* ((tid (herdr-core--get-active-terminal-id))
          (term (and tid (or (herdr-core-terminal-get tid) `((address . ,tid)))))
@@ -858,11 +884,9 @@ Keyword ARGS:
 (defun herdr-core-agy-search-artifacts ()
   "Full-text search across Antigravity artifacts using `consult-ripgrep'."
   (interactive)
-  (if (fboundp 'herdr-agy-search-artifacts)
-      (call-interactively #'herdr-agy-search-artifacts)
-    (let ((brain-dir (expand-file-name "brain" herdr-core-agy-base-dir)))
-      (when (fboundp 'consult-ripgrep)
-        (consult-ripgrep brain-dir)))))
+  (if (fboundp 'consult-ripgrep)
+      (consult-ripgrep (expand-file-name "brain" herdr-core-agy-base-dir))
+    (user-error "Command `consult-ripgrep' is not available")))
 
 ;; --- Rule Discovery (GEMINI.md / AGENTS.md) ---
 
@@ -885,7 +909,7 @@ Keyword ARGS:
         chain))))
 
 (defun herdr-core-agy--collect-rule-files (cwd)
-  "Return alist of `(SCOPE . FILE-PATH)' for `GEMINI.md' / `AGENTS.md' active in CWD."
+  "Return alist of `(SCOPE . FILE-PATH)' for rule files active in CWD."
   (let* ((gemini-home (expand-file-name "~/.gemini"))
          (global-candidates
           (append

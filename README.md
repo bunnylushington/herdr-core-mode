@@ -64,9 +64,9 @@ For local development against a clone, add `:local-repo "~/projects/herdr-core-m
 
 | Variable | Default | Description |
 | --- | --- | --- |
-| `herdr-core-executable` | `"hc"` | Path or name of the `hc` CLI executable |
-| `herdr-core-use-separate-frame` | `nil` | Open Command Center in a dedicated frame |
-| `herdr-core-sidebar-width` | `32` | Target width of `*herdr-core-sidebar*` |
+| `herdr-core-executable` | auto-detected `"hc"` | Path or name of the `hc` CLI executable |
+| `herdr-core-use-separate-frame` | `t` | Open Command Center in a dedicated frame |
+| `herdr-core-sidebar-width` | `28` | Target width of `*herdr-core-sidebar*` |
 | `herdr-core-auto-align-on-tab-select` | `nil` | Auto-align project terminal on `tab-bar` switch |
 | `herdr-core-prompt-draft-file` | `~/.emacs.d/herdr-core-prompt-draft.md` | Base path for per-terminal prompt drafts |
 | `herdr-core-sessions-file` | `~/.config/herdr-core/emacs-sessions.json` | Session persistence path for `herdr-core-resurrect` |
