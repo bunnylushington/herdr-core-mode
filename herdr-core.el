@@ -4,7 +4,7 @@
 ;; Version: 1.0.0
 ;; Package-Requires: ((emacs "29.1") (transient "0.4.0") (seq "2.24"))
 ;; Keywords: tools, terminals, agents
-;; URL: https://herdr.dev/core/
+;; URL: https://github.com/bunnylushington/herdr-core-mode
 
 ;;; Commentary:
 ;; Native Emacs integration for `herdr-core' (`hc').

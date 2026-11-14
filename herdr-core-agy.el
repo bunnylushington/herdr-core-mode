@@ -4,7 +4,7 @@
 ;; Version: 1.0.0
 ;; Package-Requires: ((emacs "29.1") (herdr-core "1.0.0"))
 ;; Keywords: tools, terminals, agents
-;; URL: https://herdr.dev/core/
+;; URL: https://github.com/bunnylushington/herdr-core-mode
 
 ;;; Commentary:
 ;; Pluggable Antigravity CLI (`agy') backend for `herdr-core-mode'.
