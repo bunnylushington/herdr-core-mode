@@ -84,7 +84,7 @@ The frame is named \"Herdr Core Command Center\"."
   :group 'herdr-core)
 
 (defcustom herdr-core-sidebar-auto-focus-on-nav t
-  "If non-nil, moving up/down in `*herdr-core-sidebar*' immediately displays that session."
+  "If non-nil, moving up/down in `*herdr-core-sidebar*' displays that session."
   :type 'boolean
   :group 'herdr-core)
 
@@ -101,7 +101,7 @@ The frame is named \"Herdr Core Command Center\"."
 
 (defcustom herdr-core-sessions-file
   (expand-file-name "~/.config/herdr-core/emacs-sessions.json")
-  "File path where live agent terminals and conversation IDs are persisted for reboot resurrection."
+  "File path where live agent terminals and conversation IDs are persisted."
   :type 'file
   :group 'herdr-core)
 
@@ -128,6 +128,12 @@ The frame is named \"Herdr Core Command Center\"."
 
 (defvar herdr-core--events-reconnect-timer nil
   "Timer for restarting `hc events --json' if the stream exits unexpectedly.")
+
+(defvar herdr-core--last-persisted-sessions nil
+  "Last session list persisted to `herdr-core-sessions-file'.")
+
+(defvar herdr-core--enforcing-sidebar-width nil
+  "Non-nil while `herdr-core--enforce-sidebar-width' is resizing.")
 
 (defvar-local herdr-core--buffer-terminal-id nil
   "The `hc' terminal address (e.g. \"t1\") attached in this `ghostel' buffer.")
@@ -335,7 +341,9 @@ Handles both `hc ls --json' (where `status' is a string) and
     (dolist (term terms)
       (when (string= (or (cdr (assoc 'state term)) "live") "live")
         (let* ((addr (cdr (assoc 'address term)))
-               (full (or (and addr (herdr-core-terminal-get addr)) term))
+               (full (or (and addr (null (assoc 'labels term))
+                              (herdr-core-terminal-get addr))
+                         term))
                (project (herdr-core--terminal-project full))
                (cwd (herdr-core--terminal-cwd full))
                (name (cdr (assoc 'name full)))
@@ -364,16 +372,17 @@ Handles both `hc ls --json' (where `status' is a string) and
     (nreverse entries)))
 
 (defun herdr-core--persist-sessions (&optional terminals)
-  "Save live agent session metadata to `herdr-core-sessions-file' for reboot resurrection."
+  "Save live agent session metadata to `herdr-core-sessions-file'."
   (when herdr-core-sessions-file
     (let ((entries (herdr-core--collect-resurrectable-sessions terminals)))
-      (when entries
+      (when (and entries (not (equal entries herdr-core--last-persisted-sessions)))
         (ignore-errors
           (make-directory (file-name-directory herdr-core-sessions-file) t)
           (let ((json-encoding-pretty-print t))
             (with-temp-file herdr-core-sessions-file
               (insert (json-encode `((version . 1)
-                                     (sessions . ,(vconcat entries))))))))))))
+                                     (sessions . ,(vconcat entries)))))))
+          (setq herdr-core--last-persisted-sessions entries))))))
 
 (defun herdr-core--build-resurrect-args (entry)
   "Build `hc run' CLI argument list to resurrect session ENTRY."
@@ -383,7 +392,7 @@ Handles both `hc ls --json' (where `status' is a string) and
          (role (cdr (assoc 'role entry)))
          (app (or (cdr (assoc 'app entry)) "agy"))
          (session-id (cdr (assoc 'session_id entry)))
-         (args (list "run" "--bg" "--keep"
+         (args (list "run" "--bg" "--keep" "--json"
                      "--cwd" (expand-file-name cwd)
                      "--label" (format "project=%s" project)
                      "--label" (format "app=%s" app))))
@@ -470,7 +479,7 @@ If ON-SUCCESS is non-nil, call it with no arguments after a zero exit."
   "Send TEXT to TERMINAL-ID in `herdr-core'.
 When EXECUTE-P is non-nil, asynchronously run `hc send <terminal-id> <text>'
 \(which pastes and presses Enter).  When EXECUTE-P is nil, send text to the
-attached `ghostel' buffer if live, or fall back to async `hc send'."
+attached `ghostel' buffer if live."
   (if execute-p
       (progn
         (herdr-core--send-async terminal-id text)
@@ -480,11 +489,12 @@ attached `ghostel' buffer if live, or fall back to async `hc send'."
           (with-current-buffer buf
             (ghostel-send-string text)
             t)
-        (herdr-core--send-async terminal-id text)
-        t))))
+        (user-error
+         "Terminal %s is not attached in a ghostel buffer; pass prefix arg to execute via `hc send'"
+         terminal-id)))))
 
 (defun herdr-core--prompt-target-terminal (&optional prompt)
-  "Return the target `hc' terminal ID, prompting if not in a `*hc:*' or sidebar buffer.
+  "Return the target `hc' terminal ID, prompting if needed.
 Defaults to the last focused / project-matching terminal."
   (or (and (bound-and-true-p herdr-core--buffer-terminal-id)
            herdr-core--buffer-terminal-id)
@@ -554,25 +564,37 @@ With prefix RUN, submit it immediately."
                      (string= herdr-core--buffer-terminal-id terminal-id))))
             (buffer-list)))
 
+(defvar herdr-core-terminal-mode-map
+  (let ((map (make-sparse-keymap)))
+    (define-key map (kbd "C-x 3") #'herdr-core-buffer-split-right)
+    (define-key map (kbd "C-x 2") #'herdr-core-buffer-split-down)
+    (define-key map (kbd "C-x k") #'herdr-core-buffer-kill-terminal)
+    (define-key map (kbd "C-c C-s") #'herdr-core-toggle-sidebar-focus)
+    (define-key map (kbd "C-x h") #'herdr-core-focus-sidebar)
+    (define-key map (kbd "C-x <left>") #'herdr-core-focus-sidebar)
+    (define-key map (kbd "C-x n") #'herdr-core-next-session)
+    (define-key map (kbd "C-x <down>") #'herdr-core-next-session)
+    (define-key map (kbd "C-x p") #'herdr-core-prev-session)
+    (define-key map (kbd "C-x <up>") #'herdr-core-prev-session)
+    (define-key map (kbd "M-o") #'herdr-core-toggle-sidebar-focus)
+    (define-key map (kbd "C-c C-p") #'herdr-core-prompt-open)
+    map)
+  "Keymap for `herdr-core-terminal-mode'.")
+
+(define-minor-mode herdr-core-terminal-mode
+  "Buffer-local minor mode for `herdr-core' `ghostel' terminal buffers."
+  :init-value nil
+  :lighter nil
+  :keymap herdr-core-terminal-mode-map)
+
 (defun herdr-core--setup-terminal-buffer-keys ()
   "Configure buffer-local keys inside a native `*hc:...*' `ghostel' buffer."
   (when (bound-and-true-p herdr-core--buffer-terminal-id)
-    (let ((map (make-sparse-keymap)))
-      (define-key map (kbd "C-x 3") #'herdr-core-buffer-split-right)
-      (define-key map (kbd "C-x 2") #'herdr-core-buffer-split-down)
-      (define-key map (kbd "C-x k") #'herdr-core-buffer-kill-terminal)
-      (define-key map (kbd "C-c C-s") #'herdr-core-toggle-sidebar-focus)
-      (define-key map (kbd "C-x h") #'herdr-core-focus-sidebar)
-      (define-key map (kbd "C-x <left>") #'herdr-core-focus-sidebar)
-      (define-key map (kbd "C-x n") #'herdr-core-next-session)
-      (define-key map (kbd "C-x <down>") #'herdr-core-next-session)
-      (define-key map (kbd "C-x p") #'herdr-core-prev-session)
-      (define-key map (kbd "C-x <up>") #'herdr-core-prev-session)
-      (define-key map (kbd "M-o") #'herdr-core-toggle-sidebar-focus)
-      (define-key map (kbd "C-c C-p") #'herdr-core-prompt-open)
-      (setq-local minor-mode-overriding-map-alist
-                  (cons (cons t map)
-                        (assq-delete-all t minor-mode-overriding-map-alist))))))
+    (herdr-core-terminal-mode 1)
+    (setq-local minor-mode-overriding-map-alist
+                (cons (cons 'herdr-core-terminal-mode herdr-core-terminal-mode-map)
+                      (assq-delete-all 'herdr-core-terminal-mode
+                                       minor-mode-overriding-map-alist)))))
 
 (defun herdr-core--ensure-terminal-buffer (terminal-id &optional project-label display-window no-select)
   "Ensure a native `ghostel' buffer exists and is attached to TERMINAL-ID.
@@ -757,6 +779,10 @@ DIRECTION-LABEL is used in the status message (e.g. \"right\" or \"bottom\")."
     map)
   "Keymap for `herdr-core-sidebar-mode'.")
 
+(defun herdr-core--sidebar-on-kill ()
+  "Clean up global sidebar hooks when `*herdr-core-sidebar*' is killed."
+  (remove-hook 'window-size-change-functions #'herdr-core--enforce-sidebar-width))
+
 (define-derived-mode herdr-core-sidebar-mode special-mode "Herdr-Core-Sidebar"
   "Major mode for the Herdr Core project & agent sidebar."
   (setq truncate-lines t
@@ -765,6 +791,7 @@ DIRECTION-LABEL is used in the status message (e.g. \"right\" or \"bottom\")."
         window-size-fixed nil)
   (setq-local window-min-width herdr-core-sidebar-min-width)
   (add-hook 'window-size-change-functions #'herdr-core--enforce-sidebar-width)
+  (add-hook 'kill-buffer-hook #'herdr-core--sidebar-on-kill nil t)
   (hl-line-mode 1))
 
 (defun herdr-core-sidebar-browse-artifacts ()
@@ -802,7 +829,7 @@ DIRECTION-LABEL is used in the status message (e.g. \"right\" or \"bottom\")."
       (user-error "Move point to a terminal line to attach"))))
 
 (defun herdr-core-sidebar-preview ()
-  "Display the `hc' terminal at point in the right pane while keeping sidebar focus."
+  "Display the `hc' terminal at point while keeping sidebar focus."
   (interactive)
   (let ((addr (get-text-property (point) 'herdr-core-address)))
     (if addr
@@ -816,7 +843,7 @@ DIRECTION-LABEL is used in the status message (e.g. \"right\" or \"bottom\")."
   (herdr-core-sidebar-visit))
 
 (defun herdr-core-sidebar--entry-positions ()
-  "Return ordered list of `(POS . ADDR)' for each terminal entry in current sidebar buffer."
+  "Return ordered `(POS . ADDR)' list for terminal entries in sidebar."
   (let (entries)
     (save-excursion
       (goto-char (point-min))
@@ -876,7 +903,7 @@ DIRECTION-LABEL is used in the status message (e.g. \"right\" or \"bottom\")."
 
 ;;;###autoload
 (defun herdr-core-toggle-sidebar-focus ()
-  "Toggle keyboard focus between the `*herdr-core-sidebar*' and the active terminal panel."
+  "Toggle focus between `*herdr-core-sidebar*' and the active terminal."
   (interactive)
   (if (eq major-mode 'herdr-core-sidebar-mode)
       (let* ((frame (or (herdr-core-get-separate-frame) (selected-frame)))
@@ -932,7 +959,7 @@ DIRECTION-LABEL is used in the status message (e.g. \"right\" or \"bottom\")."
                               (not (string-empty-p session-title))
                               session-title))))
 
-(defun herdr-core--render-sidebar-Buffer (buf terms)
+(defun herdr-core--render-sidebar-buffer (buf terms)
   "Render TERMS into sidebar buffer BUF."
   (with-current-buffer buf
     (let ((inhibit-read-only t)
@@ -1001,7 +1028,7 @@ DIRECTION-LABEL is used in the status message (e.g. \"right\" or \"bottom\")."
 
 ;;;###autoload
 (defun herdr-core-sidebar-reset-width (&optional width)
-  "Reset the `*herdr-core-sidebar*' window width to WIDTH (or `herdr-core-sidebar-width')."
+  "Reset `*herdr-core-sidebar*' window width to WIDTH or default."
   (interactive)
   (let* ((target (max herdr-core-sidebar-min-width
                       (or width herdr-core-sidebar-width)))
@@ -1018,19 +1045,21 @@ DIRECTION-LABEL is used in the status message (e.g. \"right\" or \"bottom\")."
       (window-preserve-size win t t))))
 
 (defun herdr-core--enforce-sidebar-width (&optional frame)
-  "Ensure any visible `*herdr-core-sidebar*' window in FRAME is at least `herdr-core-sidebar-min-width'."
-  (let* ((buf (get-buffer "*herdr-core-sidebar*"))
-         (win (and buf (get-buffer-window buf (or frame t)))))
-    (when (and win (window-live-p win))
-      (with-current-buffer buf
-        (setq-local window-size-fixed nil)
-        (setq-local window-min-width herdr-core-sidebar-min-width))
-      (when (< (window-width win) herdr-core-sidebar-min-width)
-        (herdr-core-sidebar-reset-width herdr-core-sidebar-width)))))
+  "Ensure `*herdr-core-sidebar*' in FRAME meets minimum width."
+  (unless herdr-core--enforcing-sidebar-width
+    (let* ((herdr-core--enforcing-sidebar-width t)
+           (buf (get-buffer "*herdr-core-sidebar*"))
+           (win (and buf (get-buffer-window buf (or frame t)))))
+      (when (and win (window-live-p win))
+        (with-current-buffer buf
+          (setq-local window-size-fixed nil)
+          (setq-local window-min-width herdr-core-sidebar-min-width))
+        (when (< (window-width win) herdr-core-sidebar-min-width)
+          (herdr-core-sidebar-reset-width herdr-core-sidebar-width))))))
 
 ;;;###autoload
 (defun herdr-core--sidebar-update-focus ()
-  "Update the focus dot and bold face in `*herdr-core-sidebar*' without subprocesses."
+  "Update focus dot and bold face in `*herdr-core-sidebar*'."
   (when-let* ((buf (get-buffer "*herdr-core-sidebar*")))
     (with-current-buffer buf
       (let ((inhibit-read-only t))
@@ -1078,7 +1107,7 @@ When FORCE-FETCH is non-nil (or called interactively), bypass the cache."
       (let ((terms (if force-fetch
                        (herdr-core-terminal-list)
                      (or herdr-core--terminals-cache (herdr-core-terminal-list)))))
-        (herdr-core--render-sidebar-Buffer buf terms))
+        (herdr-core--render-sidebar-buffer buf terms))
       (herdr-core--enforce-sidebar-width))))
 
 (defun herdr-core--display-sidebar ()
@@ -1089,7 +1118,7 @@ When FORCE-FETCH is non-nil (or called interactively), bypass the cache."
         (herdr-core-sidebar-mode))
       (setq-local window-size-fixed nil)
       (setq-local window-min-width herdr-core-sidebar-min-width))
-    (herdr-core--render-sidebar-Buffer buf (herdr-core-terminal-list))
+    (herdr-core--render-sidebar-buffer buf (herdr-core-terminal-list))
     (let ((win (display-buffer-in-side-window
                 buf
                 `((side . left)
@@ -1111,7 +1140,7 @@ When FORCE-FETCH is non-nil (or called interactively), bypass the cache."
 
 ;;;###autoload
 (defun herdr-core-align-workspace ()
-  "Ensure a live `herdr-core' terminal exists for the current project and return its address."
+  "Ensure a live `herdr-core' terminal exists for the current project."
   (interactive)
   (let* ((proj-root (herdr-core--project-root))
          (proj-name (herdr-core--project-name))
@@ -1129,13 +1158,16 @@ When FORCE-FETCH is non-nil (or called interactively), bypass the cache."
 
 ;;;###autoload
 (defun herdr-core-toggle ()
-  "Toggle the Herdr Core Command Center (Left Sidebar + Right Native Ghostel Terminal)."
+  "Toggle the Herdr Core Command Center (Sidebar + Ghostel Terminal)."
   (interactive)
-  (herdr-core-events-start)
   (if herdr-core-use-separate-frame
       (let ((frame (herdr-core-get-separate-frame)))
         (if (and frame (frame-live-p frame))
-            (delete-frame frame)
+            (progn
+              (delete-frame frame)
+              (unless (herdr-core--events-needed-p)
+                (herdr-core-events-stop)))
+          (herdr-core-events-start)
           (let* ((target-addr (or (herdr-core-align-workspace)
                                   (herdr-core--get-active-terminal-id)))
                  (new-frame (make-frame '((name . "Herdr Core Command Center")
@@ -1151,7 +1183,11 @@ When FORCE-FETCH is non-nil (or called interactively), bypass the cache."
               (herdr-core-attach target-addr)))))
     (let ((sidebar-win (get-buffer-window "*herdr-core-sidebar*")))
       (if sidebar-win
-          (delete-window sidebar-win)
+          (progn
+            (delete-window sidebar-win)
+            (unless (herdr-core--events-needed-p)
+              (herdr-core-events-stop)))
+        (herdr-core-events-start)
         (let ((target-addr (or (herdr-core-align-workspace)
                                (herdr-core--get-active-terminal-id))))
           (herdr-core--display-sidebar)
@@ -1198,7 +1234,8 @@ When FORCE-FETCH is non-nil (or called interactively), bypass the cache."
 
 ;;;###autoload
 (defun herdr-core-create-space (label cwd &optional agent-name)
-  "Create a new `herdr-core' project terminal with LABEL, CWD, and optional AGENT-NAME."
+  "Create a new `herdr-core' project terminal.
+Uses LABEL, CWD, and optional AGENT-NAME."
   (interactive
    (let* ((cwd (read-directory-name "CWD: " (herdr-core--default-create-cwd)))
           (default-label (or (herdr-core--project-name cwd) "project"))
@@ -1279,68 +1316,70 @@ When FORCE-FETCH is non-nil (or called interactively), bypass the cache."
 
 ;;;###autoload
 (defun herdr-core-status-posframe (&optional _event)
-  "Show a floating posframe status panel of all `herdr-core' projects and terminals."
+  "Show a floating posframe status panel of `herdr-core' projects."
   (interactive)
   (let* ((terms (herdr-core-terminal-list))
          (output-buffer (get-buffer-create " *herdr-core-status-temp*"))
          (counter 0)
          (index-map nil))
-    (with-current-buffer output-buffer
-      (erase-buffer)
-      (insert "\n")
-      (insert (propertize "  Herdr Core Status (hc)\n"
-                          'face '(:weight bold :inherit font-lock-keyword-face)))
-      (insert (propertize "  ======================\n\n" 'face 'shadow))
-      (if (not terms)
-          (insert "  No active herdr-core terminals found.\n")
-        (dolist (group (seq-group-by #'herdr-core--terminal-project terms))
-          (let ((proj (car group))
-                (proj-terms (cdr group)))
-            (insert (propertize (format "  📂 %s\n" proj)
-                                'face '(:weight bold :inherit font-lock-type-face)))
-            (dolist (t-item proj-terms)
-              (setq counter (1+ counter))
-              (let* ((addr (cdr (assoc 'address t-item)))
-                     (full (or (herdr-core-terminal-get addr) t-item))
-                     (status (herdr-core--effective-status full))
-                     (fmt (herdr-core--format-status status))
-                     (info (herdr-core--terminal-display-info full))
-                     (disp (plist-get info :display-name))
-                     (topic (plist-get info :session-title))
-                     (focused (and herdr-core--focused-terminal-id
-                                   (string= addr herdr-core--focused-terminal-id))))
-                (when (<= counter 9)
-                  (push (cons (+ ?0 counter) addr) index-map))
-                (insert (format "    %s • %s: [%s %s]"
-                                (propertize (format "[%d]" counter) 'face 'font-lock-keyword-face)
-                                (propertize disp 'face 'bold)
-                                (car fmt)
-                                (propertize status 'face (cdr fmt))))
-                (when topic
-                  (insert (propertize (format " — %s" topic) 'face 'font-lock-doc-face)))
-                (if focused
-                    (insert (propertize " <focused>\n" 'face '(:weight bold :inherit error)))
-                  (insert "\n"))))
-            (insert "\n"))))
-      (let ((content (buffer-string)))
-        (if (and (fboundp 'posframe-workable-p) (posframe-workable-p))
-            (let ((target-addr nil))
-              (posframe-show
-               "herdr-core-status"
-               :border-width 1
-               :internal-border-width 10
-               :poshandler #'posframe-poshandler-frame-center
-               :string content)
-              (unwind-protect
-                  (let ((key (read-key "Press [1-9] to attach terminal, or any key to dismiss...")))
-                    (when (not (consp key))
-                      (setq target-addr (cdr (assoc key index-map)))))
-                (posframe-delete "herdr-core-status"))
-              (when target-addr
-                (herdr-core-attach target-addr)))
-          (with-output-to-temp-buffer "*Herdr Core Status*"
-            (princ content)))))
-    (kill-buffer output-buffer)))
+    (unwind-protect
+        (with-current-buffer output-buffer
+          (erase-buffer)
+          (insert "\n")
+          (insert (propertize "  Herdr Core Status (hc)\n"
+                              'face '(:weight bold :inherit font-lock-keyword-face)))
+          (insert (propertize "  ======================\n\n" 'face 'shadow))
+          (if (not terms)
+              (insert "  No active herdr-core terminals found.\n")
+            (dolist (group (seq-group-by #'herdr-core--terminal-project terms))
+              (let ((proj (car group))
+                    (proj-terms (cdr group)))
+                (insert (propertize (format "  📂 %s\n" proj)
+                                    'face '(:weight bold :inherit font-lock-type-face)))
+                (dolist (t-item proj-terms)
+                  (setq counter (1+ counter))
+                  (let* ((addr (cdr (assoc 'address t-item)))
+                         (full (or (herdr-core-terminal-get addr) t-item))
+                         (status (herdr-core--effective-status full))
+                         (fmt (herdr-core--format-status status))
+                         (info (herdr-core--terminal-display-info full))
+                         (disp (plist-get info :display-name))
+                         (topic (plist-get info :session-title))
+                         (focused (and herdr-core--focused-terminal-id
+                                       (string= addr herdr-core--focused-terminal-id))))
+                    (when (<= counter 9)
+                      (push (cons (+ ?0 counter) addr) index-map))
+                    (insert (format "    %s • %s: [%s %s]"
+                                    (propertize (format "[%d]" counter) 'face 'font-lock-keyword-face)
+                                    (propertize disp 'face 'bold)
+                                    (car fmt)
+                                    (propertize status 'face (cdr fmt))))
+                    (when topic
+                      (insert (propertize (format " — %s" topic) 'face 'font-lock-doc-face)))
+                    (if focused
+                        (insert (propertize " <focused>\n" 'face '(:weight bold :inherit error)))
+                      (insert "\n"))))
+                (insert "\n"))))
+          (let ((content (buffer-string)))
+            (if (and (fboundp 'posframe-workable-p) (posframe-workable-p))
+                (let ((target-addr nil))
+                  (posframe-show
+                   "herdr-core-status"
+                   :border-width 1
+                   :internal-border-width 10
+                   :poshandler #'posframe-poshandler-frame-center
+                   :string content)
+                  (unwind-protect
+                      (let ((key (read-key "Press [1-9] to attach terminal, or any key to dismiss...")))
+                        (when (not (consp key))
+                          (setq target-addr (cdr (assoc key index-map)))))
+                    (posframe-delete "herdr-core-status"))
+                  (when target-addr
+                    (herdr-core-attach target-addr)))
+              (with-output-to-temp-buffer "*Herdr Core Status*"
+                (princ content)))))
+      (when (buffer-live-p output-buffer)
+        (kill-buffer output-buffer)))))
 
 ;; --- Multi-Line Prompt Buffer (*herdr-core-prompt*) ---
 
@@ -1557,9 +1596,13 @@ When FORCE-FETCH is non-nil (or called interactively), bypass the cache."
             (insert initial-text)
             (goto-char (point-max)))
           (add-hook 'after-change-functions #'herdr-core-prompt--save-draft-hook nil t))
-        (let ((window (split-window target-win -15 'below)))
-          (select-window window)
-          (switch-to-buffer buf))))))
+        (let ((window (or (ignore-errors (split-window target-win -15 'below))
+                          (ignore-errors (split-window target-win nil 'below)))))
+          (if (window-live-p window)
+              (progn
+                (select-window window)
+                (switch-to-buffer buf))
+            (pop-to-buffer buf)))))))
 
 (defun herdr-core-prompt-send ()
   "Submit the prompt in `*herdr-core-prompt*' to its target `hc' terminal."
@@ -1701,7 +1744,8 @@ terminal, it is used as the default; otherwise INCLUDE-NEW-LABEL is default."
       (cdr (assoc selected all-choices)))))
 
 (defun herdr-core--build-review-prompt (scope cwd &optional custom-notes)
-  "Build a git-scoped code review prompt for SCOPE in CWD with optional CUSTOM-NOTES."
+  "Build a git-scoped code review prompt for SCOPE in CWD.
+Includes optional CUSTOM-NOTES when non-empty."
   (let* ((scope-desc
           (pcase scope
             ('uncommitted
@@ -1719,7 +1763,7 @@ terminal, it is used as the default; otherwise INCLUDE-NEW-LABEL is default."
             scope-desc notes)))
 
 (defun herdr-core--send-when-ready (terminal-id text)
-  "Wait asynchronously for newly spawned TERMINAL-ID to become ready, then send TEXT."
+  "Wait asynchronously for TERMINAL-ID to become ready, then send TEXT."
   (make-process
    :name (format "hc-wait-%s" terminal-id)
    :buffer nil
@@ -1751,9 +1795,10 @@ LABEL is an optional short description for user messages."
 
 ;;;###autoload
 (defun herdr-core-review-changes ()
-  "Send a git-scoped code review request to a new or existing `hc' terminal.
-If the current terminal previously triggered a review and that reviewer terminal
-is still live, it is offered as the default; otherwise `[New Reviewer]' is default."
+  "Send a git-scoped code review request to a `hc' terminal.
+If the current terminal previously triggered a review and that reviewer
+terminal is still live, it is offered as the default; otherwise
+`[New Reviewer]' is default."
   (interactive)
   (let* ((source-tid (herdr-core--get-active-terminal-id))
          (source-term (and source-tid (or (herdr-core-terminal-get source-tid)
@@ -1812,7 +1857,7 @@ is still live, it is offered as the default; otherwise `[New Reviewer]' is defau
 
 ;;;###autoload
 (defun herdr-core-handoff-to-terminal ()
-  "Send context (region or active terminal's latest response) to another `hc' terminal."
+  "Send region or active terminal's latest response to another `hc' terminal."
   (interactive)
   (let* ((from-region-p (use-region-p))
          (source-tid (unless from-region-p (herdr-core--get-active-terminal-id)))
@@ -1839,8 +1884,17 @@ is still live, it is offered as the default; otherwise `[New Reviewer]' is defau
 
 ;; --- Real-Time Push Event Stream (`hc events --json`) & Tab-Bar Indicator ---
 
+(defvar herdr-core-tab-bar-indicator-mode nil)
+
 (defvar herdr-core-tab-bar-string ""
   "Tab-bar indicator string for `herdr-core-tab-bar-indicator-mode'.")
+
+(defun herdr-core--events-needed-p ()
+  "Return non-nil if the `hc events --json' stream should stay active."
+  (or herdr-core-tab-bar-indicator-mode
+      (and (get-buffer-window "*herdr-core-sidebar*" t) t)
+      (when-let* ((frame (herdr-core-get-separate-frame)))
+        (frame-live-p frame))))
 
 (defun herdr-core--format-tab-bar-from-terminals (terms)
   "Compute `herdr-core-tab-bar-string' from live TERMS list."
@@ -1902,28 +1956,30 @@ is still live, it is offered as the default; otherwise `[New Reviewer]' is defau
 (defun herdr-core--events-filter (_proc chunk)
   "Process filter for `herdr-core--events-process' receiving CHUNK."
   (setq herdr-core--events-partial (concat herdr-core--events-partial chunk))
+  (when (> (length herdr-core--events-partial) 1048576)
+    (setq herdr-core--events-partial ""))
   (let ((lines (split-string herdr-core--events-partial "\n"))
-        (saw-event nil))
+        (last-event nil))
     (setq herdr-core--events-partial (car (last lines)))
     (dolist (line (butlast lines))
       (when (not (string-empty-p (string-trim line)))
         (let ((parsed (herdr-core--parse-json line)))
           (when parsed
-            (setq saw-event t)))))
-    (when saw-event
-      (herdr-core--schedule-events-refresh))))
+            (setq last-event parsed)))))
+    (when last-event
+      (herdr-core--handle-event-json last-event))))
 
 (defun herdr-core--events-sentinel (proc _event)
   "Handle `hc events --json' exit and reconnect if still enabled."
   (when (eq proc herdr-core--events-process)
     (setq herdr-core--events-process nil)
-    (when (and herdr-core-tab-bar-indicator-mode
+    (when (and (herdr-core--events-needed-p)
                (not (timerp herdr-core--events-reconnect-timer)))
       (setq herdr-core--events-reconnect-timer
             (run-at-time 2.0 nil
                          (lambda ()
                            (setq herdr-core--events-reconnect-timer nil)
-                           (when herdr-core-tab-bar-indicator-mode
+                           (when (herdr-core--events-needed-p)
                              (herdr-core-events-start))))))))
 
 ;;;###autoload
@@ -1963,7 +2019,7 @@ is still live, it is offered as the default; otherwise `[New Reviewer]' is defau
   (setq herdr-core--events-process nil))
 
 (defun herdr-core-tab-bar-format-indicator ()
-  "Format function for `tab-bar-format' when `herdr-core-tab-bar-indicator-mode' is active."
+  "Format function for `tab-bar-format' when tab-bar indicator is active."
   (and herdr-core-tab-bar-indicator-mode
        `((herdr-core-status menu-item ,herdr-core-tab-bar-string herdr-core-status-posframe
                             :help "mouse-1: Open Herdr Core Status Panel"))))
@@ -1981,7 +2037,8 @@ is still live, it is offered as the default; otherwise `[New Reviewer]' is defau
           (setq tab-bar-format (append tab-bar-format '(herdr-core-tab-bar-format-indicator)))
           (tab-bar-mode 1)))
     (setq tab-bar-format (delete 'herdr-core-tab-bar-format-indicator tab-bar-format))
-    (herdr-core-events-stop)))
+    (unless (herdr-core--events-needed-p)
+      (herdr-core-events-stop))))
 
 ;; --- Keymap, Minor Mode & Transient Menu ---
 
@@ -2004,7 +2061,7 @@ is still live, it is offered as the default; otherwise `[New Reviewer]' is defau
     (define-key map (kbd "C-c H i") #'herdr-core-agy-import-recent-output-to-buffer)
     (define-key map (kbd "C-c H I") #'herdr-core-agy-import-recent-output)
     map)
-  "Keymap for `herdr-core-mode' (`C-c H' prefix to coexist with `herdr-mode' on `C-c h').")
+  "Keymap for `herdr-core-mode' (`C-c H' prefix).")
 
 ;;;###autoload
 (define-minor-mode herdr-core-mode

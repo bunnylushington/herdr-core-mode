@@ -51,7 +51,7 @@
                (lambda (_term) "Simplifying PR #202 (📄2)")))
       (with-temp-buffer
         (herdr-core-sidebar-mode)
-        (herdr-core--render-sidebar-Buffer (current-buffer) terms)
+        (herdr-core--render-sidebar-buffer (current-buffer) terms)
         (let ((content (buffer-string)))
           (should (string-match-p "📂 tollbooth" content))
           (should (string-match-p "🏃 • developer (t1)" content))
@@ -71,7 +71,7 @@
                   (session_id . "5eb54ad3-909d-4c92-a6e3-e51360db574a")))
          (args (herdr-core--build-resurrect-args entry)))
     (should (equal args
-                   '("run" "--bg" "--keep"
+                   '("run" "--bg" "--keep" "--json"
                      "--cwd" "/Users/bunnylushington/workspace/tollbooth"
                      "--label" "project=tollbooth"
                      "--label" "app=agy"
@@ -142,7 +142,7 @@
                  (push (cons tid no-select) attached))))
       (with-temp-buffer
         (herdr-core-sidebar-mode)
-        (herdr-core--render-sidebar-Buffer (current-buffer) terms)
+        (herdr-core--render-sidebar-buffer (current-buffer) terms)
         (should (equal (get-text-property (point) 'herdr-core-address) "t1"))
         (herdr-core-sidebar-next-session)
         (should (equal (get-text-property (point) 'herdr-core-address) "t2"))
@@ -307,6 +307,67 @@
              (lambda (&optional _prompt) nil)))
     (should-error (herdr-core-prompt-open) :type 'user-error)
     (should (null (get-buffer "*herdr-core-prompt*")))))
+
+(ert-deftest herdr-core-test-resurrect-counts-restored ()
+  "Verify `herdr-core-resurrect' skips live sessions and counts restored ones."
+  (let* ((tmp-dir (make-temp-file "hc-resurrect-test-" t))
+         (herdr-core-sessions-file (expand-file-name "sessions.json" tmp-dir))
+         (run-calls nil))
+    (unwind-protect
+        (progn
+          (with-temp-file herdr-core-sessions-file
+            (insert (json-encode
+                     '((version . 1)
+                       (sessions . [((address . "t1")
+                                     (project . "projA")
+                                     (cwd . "/tmp")
+                                     (app . "agy")
+                                     (session_id . "11111111-1111-1111-1111-111111111111"))
+                                    ((address . "t2")
+                                     (project . "projB")
+                                     (cwd . "/tmp")
+                                     (app . "agy")
+                                     (session_id . "22222222-2222-2222-2222-222222222222"))])))))
+          (cl-letf (((symbol-function 'herdr-core-terminal-list)
+                     (lambda (&optional _)
+                       '(((address . "t1")
+                          (state . "live")
+                          (labels . ((agy_session . "11111111-1111-1111-1111-111111111111")))))))
+                    ((symbol-function 'herdr-core-terminal-get)
+                     (lambda (_addr)
+                       '((address . "t1")
+                         (labels . ((agy_session . "11111111-1111-1111-1111-111111111111"))))))
+                    ((symbol-function 'herdr-core--run-cli)
+                     (lambda (args)
+                       (push args run-calls)
+                       (when (member "--json" args)
+                         '((address . "t3")))))
+                    ((symbol-function 'herdr-core-sidebar-refresh) #'ignore))
+            (herdr-core-resurrect)
+            (should (= (length run-calls) 1))
+            (should (member "--json" (car run-calls)))
+            (should (member "22222222-2222-2222-2222-222222222222" (car run-calls)))))
+      (delete-directory tmp-dir t))))
+
+(ert-deftest herdr-core-test-send-to-terminal-requires-buffer-without-execute ()
+  "Verify `herdr-core--send-to-terminal' refuses to execute when `execute-p' is nil."
+  (cl-letf (((symbol-function 'herdr-core--find-terminal-buffer) (lambda (_) nil)))
+    (should-error (herdr-core--send-to-terminal "t1" "hello" nil) :type 'user-error)))
+
+(ert-deftest herdr-core-test-agy-short-id-and-path-traversal ()
+  "Verify short session IDs don't error and path traversal is rejected."
+  (should (equal (herdr-core-agy--short-id "abc") "abc"))
+  (should (equal (herdr-core-agy--short-id "") "?"))
+  (should (equal (herdr-core-agy--short-id nil) "?"))
+  (should (equal (herdr-core-agy--short-id "1234567890") "12345678"))
+  (should (null (herdr-core-agy-get-artifacts "../etc")))
+  (should (null (herdr-core-agy-get-artifacts "foo/bar"))))
+
+(ert-deftest herdr-core-test-agy-search-artifacts-missing-consult ()
+  "Verify `herdr-core-agy-search-artifacts' errors cleanly without `consult-ripgrep'."
+  (cl-letf (((symbol-function 'fboundp)
+             (lambda (sym) (not (eq sym 'consult-ripgrep)))))
+    (should-error (herdr-core-agy-search-artifacts) :type 'user-error)))
 
 (provide 'herdr-core-test)
 ;;; herdr-core-test.el ends here
