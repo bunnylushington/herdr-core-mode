@@ -54,6 +54,21 @@
   :prefix "herdr-core-"
   :group 'tools)
 
+(defface herdr-core-sidebar-terminal-face
+  '((t :inherit default))
+  "Face for idle, unfocused terminal titles in `*herdr-core-sidebar*'."
+  :group 'herdr-core)
+
+(defface herdr-core-sidebar-active-terminal-face
+  '((t :inherit bold))
+  "Face for the currently focused terminal title in `*herdr-core-sidebar*'."
+  :group 'herdr-core)
+
+(defface herdr-core-sidebar-working-terminal-face
+  '((t :inherit warning :weight semi-bold))
+  "Face for actively working terminal titles in `*herdr-core-sidebar*'."
+  :group 'herdr-core)
+
 (defcustom herdr-core-executable
   (or (executable-find "hc")
       (let ((local-hc (expand-file-name "~/.local/bin/hc")))
@@ -1170,6 +1185,17 @@ DIRECTION-LABEL is used in the status message (e.g. \"right\" or \"bottom\")."
                               (not (string-empty-p session-title))
                               session-title))))
 
+(defun herdr-core--sidebar-title-face (focused status)
+  "Return face spec for a sidebar terminal title given FOCUSED and STATUS."
+  (let ((working (string= status "working")))
+    (cond
+     ((and focused working)
+      '(herdr-core-sidebar-active-terminal-face
+        herdr-core-sidebar-working-terminal-face))
+     (working 'herdr-core-sidebar-working-terminal-face)
+     (focused 'herdr-core-sidebar-active-terminal-face)
+     (t 'herdr-core-sidebar-terminal-face))))
+
 (defun herdr-core--render-sidebar-buffer (buf terms)
   "Render TERMS into sidebar buffer BUF."
   (with-current-buffer buf
@@ -1212,7 +1238,7 @@ DIRECTION-LABEL is used in the status message (e.g. \"right\" or \"bottom\")."
                                       (propertize "• " 'face 'success 'herdr-core-focus-dot t)
                                     "")
                                   (propertize disp
-                                              'face (if focused 'bold 'default)
+                                              'face (herdr-core--sidebar-title-face focused status)
                                               'herdr-core-disp-label t)))
                   (put-text-property line-start (1- (point)) 'herdr-core-entry-head addr)
                   (when branch
@@ -1225,6 +1251,7 @@ DIRECTION-LABEL is used in the status message (e.g. \"right\" or \"bottom\")."
                    line-start (point)
                    `(herdr-core-address ,addr
                      herdr-core-project ,proj
+                     herdr-core-status ,status
                      help-echo ,(format "RET / mouse-1: Focus %s%s | up/down: Switch session"
                                         addr
                                         (if branch (format " [%s]" branch) ""))))
@@ -1302,9 +1329,11 @@ DIRECTION-LABEL is used in the status message (e.g. \"right\" or \"bottom\")."
                                       (or (next-single-property-change disp-start 'herdr-core-disp-label nil line-end)
                                           line-end)))
                        (focused (and herdr-core--focused-terminal-id
-                                     (string= addr herdr-core--focused-terminal-id))))
+                                     (string= addr herdr-core--focused-terminal-id)))
+                       (status (get-text-property (point) 'herdr-core-status)))
                   (when disp-start
-                    (put-text-property disp-start disp-end 'face (if focused 'bold 'default))
+                    (put-text-property disp-start disp-end 'face
+                                       (herdr-core--sidebar-title-face focused status))
                     (when focused
                       (let ((props (text-properties-at disp-start)))
                         (goto-char disp-start)

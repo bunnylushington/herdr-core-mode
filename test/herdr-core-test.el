@@ -576,5 +576,43 @@
         (should (equal async-fetched '("t9")))
         (should (equal (cdr (assoc 'address uncached)) "t9"))))))
 
+(ert-deftest herdr-core-test-sidebar-working-terminal-face ()
+  "Verify working terminal titles use `herdr-core-sidebar-working-terminal-face'."
+  (let ((terms '(((address . "t1")
+                  (name . "rev-pr-361")
+                  (state . "live")
+                  (status . "working")
+                  (labels . ((project . "aeris") (role . "review: PR #361"))))
+                 ((address . "t2")
+                  (name . "dev")
+                  (state . "live")
+                  (status . "idle")
+                  (labels . ((project . "aeris") (role . "dev"))))))
+        (herdr-core--focused-terminal-id "t2"))
+    (cl-letf (((symbol-function 'herdr-core-agy-get-terminal-title) (lambda (_term) nil))
+              ((symbol-function 'herdr-core--git-branch) (lambda (_dir) nil)))
+      (with-temp-buffer
+        (rename-buffer "*herdr-core-sidebar*" t)
+        (herdr-core-sidebar-mode)
+        (herdr-core--render-sidebar-buffer (current-buffer) terms)
+        (goto-char (point-min))
+        (search-forward "review: PR #361")
+        (should (eq (get-text-property (match-beginning 0) 'face)
+                    'herdr-core-sidebar-working-terminal-face))
+        (search-forward "dev (t2)")
+        (should (eq (get-text-property (match-beginning 0) 'face)
+                    'herdr-core-sidebar-active-terminal-face))
+        ;; Moving focus to t1 combines active + working faces and keeps t2 idle
+        (setq herdr-core--focused-terminal-id "t1")
+        (herdr-core--sidebar-update-focus)
+        (goto-char (point-min))
+        (search-forward "review: PR #361")
+        (should (equal (get-text-property (match-beginning 0) 'face)
+                       '(herdr-core-sidebar-active-terminal-face
+                         herdr-core-sidebar-working-terminal-face)))
+        (search-forward "dev (t2)")
+        (should (eq (get-text-property (match-beginning 0) 'face)
+                    'herdr-core-sidebar-terminal-face))))))
+
 (provide 'herdr-core-test)
 ;;; herdr-core-test.el ends here
