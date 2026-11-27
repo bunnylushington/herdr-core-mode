@@ -91,7 +91,10 @@ When nil, inherits `HONORIA_REPO_DIR' from the environment (or
                        (and (boundp 'honoria-repo-dir)
                             (stringp honoria-repo-dir)
                             (not (string-empty-p honoria-repo-dir))
-                            honoria-repo-dir)))
+                            honoria-repo-dir)
+                       (let ((default-ws (expand-file-name "~/workspace")))
+                         (and (file-directory-p (expand-file-name ".honoria" default-ws))
+                              default-ws))))
          (env (copy-sequence process-environment)))
     (let ((process-environment env))
       (setenv "PATH" new-path)
@@ -239,15 +242,22 @@ LABEL is an optional human-readable target description for status messages."
            (if (zerop code)
                (let* ((res (herdr-core--parse-json output))
                       (tid (cdr (assoc 'terminal res)))
-                      (title (or (cdr (assoc 'title res)) "")))
+                      (title (or (cdr (assoc 'title res)) ""))
+                      (warning (cdr (assoc 'warning res))))
                  (herdr-core-terminal-list)
                  (herdr-core-sidebar-refresh t)
                  (when (and (stringp tid) (not (string-empty-p tid)))
                    (herdr-core-attach tid))
-                 (message "honoria herdr: %s dispatched to %s (%s)"
-                          desc (or tid "?") title))
-             (message "honoria herdr %s failed (exit %d): %s"
-                      subcmd code (string-trim (or output ""))))))))))
+                 (if (and (stringp warning) (not (string-empty-p warning)))
+                     (message "honoria herdr: %s (%s)" warning desc)
+                   (message "honoria herdr: %s dispatched to %s (%s)"
+                            desc (or tid "?") title)))
+             (let* ((err-text (string-trim (or output "")))
+                    (short-err (if (> (length err-text) 240)
+                                   (concat (substring err-text 0 240) "…")
+                                 err-text)))
+               (message "honoria herdr %s failed (exit %d): %s"
+                        subcmd code short-err)))))))))
 
 (defun herdr-core-honoria--dispatch-numbered (subcmd service num &optional new-session-p extra-args)
   "Dispatch numbered workflow SUBCMD for SERVICE and NUM via `honoria herdr'."
