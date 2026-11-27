@@ -19,10 +19,13 @@
 ;;; Code:
 
 (require 'cl-lib)
+(require 'compile)
 (require 'seq)
 (require 'subr-x)
 (require 'transient)
 (require 'herdr-core)
+
+(declare-function markdown-mode "markdown-mode" ())
 
 (defgroup herdr-core-honoria nil
   "Honoria (`honoria herdr') workflow integration for `herdr-core-mode'."
@@ -60,12 +63,24 @@ When nil, inherits `HONORIA_REPO_DIR' from the environment (or
   :type '(repeat string)
   :group 'herdr-core-honoria)
 
+(defcustom herdr-core-honoria-polish-dir
+  (expand-file-name
+   "honoria/herdr/polish"
+   (let ((xdg (getenv "XDG_CACHE_HOME")))
+     (if (and xdg (not (string-empty-p xdg)))
+         xdg
+       (expand-file-name "~/.cache"))))
+  "Directory where `honoria herdr polish' stores per-PR and per-stack reports."
+  :type 'directory
+  :group 'herdr-core-honoria)
+
 (defvar herdr-core-honoria-keybindings
   '(("C-c H P" . herdr-core-plan-issue)
     ("C-c H W" . herdr-core-review-pr)
     ("C-c H F" . herdr-core-remedy-pr)
     ("C-c H L" . herdr-core-polish-pr)
-    ("C-c H S" . herdr-core-polish-pr-stack))
+    ("C-c H S" . herdr-core-polish-pr-stack)
+    ("C-c H O" . herdr-core-polish-open-report))
   "Keybindings registered into `herdr-core-mode-map' when `honoria' is available.")
 
 (defvar herdr-core-honoria--transient-registered nil
@@ -340,10 +355,106 @@ fixes locally without pushing or updating GitHub PR comments."
          (extra (when (herdr-core-honoria--no-push-p no-push-p) '("--no-push"))))
     (herdr-core-honoria--dispatch-numbered "polish-stack" service pr-num nil extra)))
 
+(defvar herdr-core-polish-report-mode-map
+  (let ((map (make-sparse-keymap)))
+    (define-key map (kbd "q") #'quit-window)
+    (define-key map (kbd "g") #'revert-buffer)
+    map)
+  "Keymap for `herdr-core-polish-report-mode'.")
+
+(define-minor-mode herdr-core-polish-report-mode
+  "Read-only, live-updating viewer for `honoria herdr polish' reports.
+Enables `compilation-minor-mode' so `file:line' references jump straight
+into the PR worktree, and `auto-revert-mode' to track live runs."
+  :lighter " Polish-Report"
+  :keymap herdr-core-polish-report-mode-map
+  (when herdr-core-polish-report-mode
+    (read-only-mode 1)
+    (auto-revert-mode 1)
+    (compilation-minor-mode 1)))
+
+(defun herdr-core-honoria--extract-report-worktree (file)
+  "Extract the `- **Worktree:** `PATH`' directory from polish report FILE."
+  (when (and (stringp file) (file-readable-p file))
+    (with-temp-buffer
+      (insert-file-contents file nil 0 2048)
+      (goto-char (point-min))
+      (when (re-search-forward "^- \\*\\*Worktree:\\*\\* `\\([^`\n]+\\)`" nil t)
+        (let ((dir (expand-file-name (match-string 1))))
+          (when (file-directory-p dir)
+            (file-name-as-directory dir)))))))
+
+(defun herdr-core-honoria--terminal-report-path ()
+  "Return the `report' label path for the active or sidebar-selected terminal."
+  (let* ((addr (or (and (bound-and-true-p herdr-core--buffer-terminal-id)
+                        herdr-core--buffer-terminal-id)
+                   (when (eq major-mode 'herdr-core-sidebar-mode)
+                     (get-text-property (point) 'herdr-core-address))))
+         (term (when addr
+                 (or (seq-find (lambda (it)
+                                 (string= (cdr (assoc 'address it)) addr))
+                               herdr-core--terminals-cache)
+                     (herdr-core-terminal-get addr))))
+         (path (and term (herdr-core--terminal-label term 'report))))
+    (when (and (stringp path) (not (string-empty-p path)) (file-readable-p path))
+      path)))
+
+(defun herdr-core-honoria--list-polish-reports ()
+  "Return newest-first `(DISPLAY . PATH)' alist of saved polish `report.md' files."
+  (let ((root (expand-file-name herdr-core-honoria-polish-dir))
+        (entries nil))
+    (when (file-directory-p root)
+      (dolist (sub (directory-files root t "\\`[^.]"))
+        (when (file-directory-p sub)
+          (let ((report (expand-file-name "report.md" sub)))
+            (when (file-readable-p report)
+              (let* ((attrs (file-attributes report))
+                     (mtime (file-attribute-modification-time attrs))
+                     (mtime-sec (float-time mtime))
+                     (slug (file-name-nondirectory sub))
+                     (stamp (format-time-string "%Y-%m-%d %H:%M" mtime)))
+                (push (list mtime-sec (format "%s  (%s)" slug stamp) report) entries)))))))
+    (setq entries (sort entries (lambda (a b) (> (car a) (car b)))))
+    (mapcar (lambda (item) (cons (nth 1 item) (nth 2 item))) entries)))
+
+(defun herdr-core-honoria--open-report-file (file)
+  "Open polish report FILE in a read-only buffer with clickable `file:line' links."
+  (let* ((wt-dir (herdr-core-honoria--extract-report-worktree file))
+         (buf (find-file-noselect file)))
+    (with-current-buffer buf
+      (when (fboundp 'markdown-mode)
+        (unless (derived-mode-p 'markdown-mode)
+          (markdown-mode)))
+      (when wt-dir
+        (setq-local default-directory wt-dir))
+      (herdr-core-polish-report-mode 1))
+    (pop-to-buffer buf)
+    buf))
+
+;;;###autoload
+(defun herdr-core-polish-open-report (&optional choose-p)
+  "Open a `honoria herdr polish' report in a live-updating Emacs buffer.
+When called from a polish `hc' terminal buffer (or with point on one in
+`*herdr-core-sidebar*'), opens its report directly unless prefix argument
+CHOOSE-P is given.  Otherwise prompts from recent saved polish reports."
+  (interactive "P")
+  (let ((direct (unless choose-p (herdr-core-honoria--terminal-report-path))))
+    (if direct
+        (herdr-core-honoria--open-report-file direct)
+      (let ((choices (herdr-core-honoria--list-polish-reports)))
+        (unless choices
+          (user-error "No polish reports found in %s" herdr-core-honoria-polish-dir))
+        (let* ((sel (completing-read "Polish report: " (mapcar #'car choices) nil t))
+               (path (cdr (assoc sel choices))))
+          (when path
+            (herdr-core-honoria--open-report-file path)))))))
+
 (defun herdr-core-honoria-teardown ()
   "Remove Honoria workflow keybindings from `herdr-core-mode-map'."
   (dolist (binding herdr-core-honoria-keybindings)
-    (define-key herdr-core-mode-map (kbd (car binding)) nil)))
+    (define-key herdr-core-mode-map (kbd (car binding)) nil))
+  (when (boundp 'herdr-core-sidebar-mode-map)
+    (define-key herdr-core-sidebar-mode-map (kbd "O") nil)))
 
 (defun herdr-core-honoria-setup ()
   "Register Honoria keybindings and transient section when `honoria' is available.
@@ -352,6 +463,8 @@ When `honoria' is not available, ensures no Honoria keybindings are exposed."
       (herdr-core-honoria-teardown)
     (dolist (binding herdr-core-honoria-keybindings)
       (define-key herdr-core-mode-map (kbd (car binding)) (cdr binding)))
+    (when (boundp 'herdr-core-sidebar-mode-map)
+      (define-key herdr-core-sidebar-mode-map (kbd "O") #'herdr-core-polish-open-report))
     (unless herdr-core-honoria--transient-registered
       (transient-append-suffix 'herdr-core-transient '(0 3)
         ["Honoria Workflows"
@@ -362,7 +475,8 @@ When `honoria' is not available, ensures no Honoria keybindings are exposed."
          ("W"  "Review GitHub PR"      herdr-core-review-pr)
          ("F"  "Remedy PR Notes"       herdr-core-remedy-pr)
          ("L"  "Polish PR Loop"        herdr-core-polish-pr)
-         ("S"  "Polish PR Stack"       herdr-core-polish-pr-stack)])
+         ("S"  "Polish PR Stack"       herdr-core-polish-pr-stack)
+         ("O"  "Open Polish Report"    herdr-core-polish-open-report)])
       (setq herdr-core-honoria--transient-registered t))))
 
 (herdr-core-honoria-setup)

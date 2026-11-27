@@ -437,7 +437,8 @@
 (ert-deftest herdr-core-test-honoria-gating-when-unavailable ()
   "Verify Honoria keybindings and availability are suppressed when `honoria' is absent."
   (let ((herdr-core-honoria-executable "")
-        (orig-map (copy-keymap herdr-core-mode-map)))
+        (orig-map (copy-keymap herdr-core-mode-map))
+        (orig-sidebar-map (copy-keymap herdr-core-sidebar-mode-map)))
     (unwind-protect
         (progn
           (should-not (herdr-core-honoria-available-p))
@@ -447,11 +448,15 @@
           (should-not (lookup-key herdr-core-mode-map (kbd "C-c H F")))
           (should-not (lookup-key herdr-core-mode-map (kbd "C-c H L")))
           (should-not (lookup-key herdr-core-mode-map (kbd "C-c H S")))
+          (should-not (lookup-key herdr-core-mode-map (kbd "C-c H O")))
+          (should-not (lookup-key herdr-core-sidebar-mode-map (kbd "O")))
           (should-error (herdr-core-honoria--ensure-executable) :type 'user-error))
-      (setq herdr-core-mode-map orig-map)))
+      (setq herdr-core-mode-map orig-map
+            herdr-core-sidebar-mode-map orig-sidebar-map)))
   ;; When explicitly pointing at a real executable (e.g. /bin/sh), integration activates
   (let ((herdr-core-honoria-executable "/bin/sh")
-        (orig-map (copy-keymap herdr-core-mode-map)))
+        (orig-map (copy-keymap herdr-core-mode-map))
+        (orig-sidebar-map (copy-keymap herdr-core-sidebar-mode-map)))
     (unwind-protect
         (progn
           (should (herdr-core-honoria-available-p))
@@ -460,8 +465,41 @@
           (should (eq (lookup-key herdr-core-mode-map (kbd "C-c H W")) #'herdr-core-review-pr))
           (should (eq (lookup-key herdr-core-mode-map (kbd "C-c H F")) #'herdr-core-remedy-pr))
           (should (eq (lookup-key herdr-core-mode-map (kbd "C-c H L")) #'herdr-core-polish-pr))
-          (should (eq (lookup-key herdr-core-mode-map (kbd "C-c H S")) #'herdr-core-polish-pr-stack)))
-      (setq herdr-core-mode-map orig-map))))
+          (should (eq (lookup-key herdr-core-mode-map (kbd "C-c H S")) #'herdr-core-polish-pr-stack))
+          (should (eq (lookup-key herdr-core-mode-map (kbd "C-c H O")) #'herdr-core-polish-open-report))
+          (should (eq (lookup-key herdr-core-sidebar-mode-map (kbd "O")) #'herdr-core-polish-open-report)))
+      (setq herdr-core-mode-map orig-map
+            herdr-core-sidebar-mode-map orig-sidebar-map))))
+
+(ert-deftest herdr-core-test-honoria-polish-report-viewer ()
+  "Verify polish report discovery, worktree parsing, and viewer buffer modes."
+  (let* ((tmp (make-temp-file "hc-polish-rep-" t))
+         (wt-dir (expand-file-name "wt-601" tmp))
+         (rep-dir (expand-file-name "factotum-pr-601" tmp))
+         (rep-file (expand-file-name "report.md" rep-dir))
+         (herdr-core-honoria-polish-dir tmp)
+         (opened-buf nil))
+    (unwind-protect
+        (progn
+          (make-directory wt-dir t)
+          (make-directory rep-dir t)
+          (with-temp-file rep-file
+            (insert (format "# PR Polish Report — factotum PR #601\n\n- **Worktree:** `%s`\n\n- **[HIGH] F1** lib/demo.ex:42 — Fix bug\n" wt-dir)))
+          (should (equal (herdr-core-honoria--extract-report-worktree rep-file)
+                         (file-name-as-directory wt-dir)))
+          (let ((reports (herdr-core-honoria--list-polish-reports)))
+            (should (= (length reports) 1))
+            (should (equal (cdr (car reports)) rep-file)))
+          (cl-letf (((symbol-function 'pop-to-buffer) (lambda (b &rest _) b)))
+            (setq opened-buf (herdr-core-honoria--open-report-file rep-file)))
+          (with-current-buffer opened-buf
+            (should (equal default-directory (file-name-as-directory wt-dir)))
+            (should herdr-core-polish-report-mode)
+            (should buffer-read-only)
+            (should (bound-and-true-p compilation-minor-mode))))
+      (when (buffer-live-p opened-buf)
+        (kill-buffer opened-buf))
+      (delete-directory tmp t))))
 
 (ert-deftest herdr-core-test-honoria-polish-dispatch-args ()
   "Verify `herdr-core-polish-pr' and `herdr-core-polish-pr-stack' forward `--no-push'."

@@ -11,6 +11,7 @@ Native Emacs client and workspace manager for [`herdr-core`](https://herdr.dev/c
 - **Review & Handoff**: Git-scoped code review dispatch (`herdr-core-review-changes`) and terminal-to-terminal context handoff (`herdr-core-handoff-to-terminal`).
 - **Session Resurrection**: Automatic persistence (`~/.config/herdr-core/emacs-sessions.json`) and one-command restore via `herdr-core-resurrect`.
 - **Pluggable Antigravity (`agy`) Backend (`herdr-core-agy.el`)**: Resolves `agy` conversation UUIDs, displays titles/artifact counts, provides `*herdr-core-artifacts*` (`tabulated-list-mode`) and a workspace/global `GEMINI.md` / `AGENTS.md` rule browser.
+- **Optional Honoria Workflows (`herdr-core-honoria.el`)**: Automatically enabled when `honoria` is installed (completely hidden otherwise). Adds GitHub issue planning, PR review, PR remediation, automated fresh-context PR / PR-stack polish loops (`honoria herdr polish` / `polish-stack`), and a live-updating native Emacs report viewer (`herdr-core-polish-report-mode` with clickable `file:line` jumps into the PR worktree).
 
 ## Requirements
 
@@ -19,7 +20,7 @@ Native Emacs client and workspace manager for [`herdr-core`](https://herdr.dev/c
 - **Terminal**: [`ghostel`](https://github.com/dakra/ghostel)
 - **Optional**:
   - `agy` (Antigravity CLI) for `herdr-core-agy`
-  - `honoria` (`honoria herdr`) + `gh` for `herdr-core-honoria` (`herdr-core-plan-issue`, `herdr-core-review-pr`, `herdr-core-remedy-pr`, `herdr-core-polish-pr`, `herdr-core-polish-pr-stack`); automatically hidden when `honoria` is not installed
+  - `honoria` (`honoria herdr`) + `gh` for `herdr-core-honoria` (`herdr-core-plan-issue`, `herdr-core-review-pr`, `herdr-core-remedy-pr`, `herdr-core-polish-pr`, `herdr-core-polish-pr-stack`, `herdr-core-polish-open-report`); automatically hidden when `honoria` is not installed
   - `posframe` for `herdr-core-status-posframe`
   - `markdown-mode` for `*herdr-core-prompt*`
   - `consult` + `rg` for `herdr-core-agy-search-artifacts`
@@ -71,6 +72,7 @@ For local development against a clone, add `:local-repo "~/projects/herdr-core-m
 | `herdr-core-auto-align-on-tab-select` | `nil` | Auto-align project terminal on `tab-bar` switch |
 | `herdr-core-prompt-draft-file` | `~/.emacs.d/herdr-core-prompt-draft.md` | Base path for per-terminal prompt drafts |
 | `herdr-core-sessions-file` | `~/.config/herdr-core/emacs-sessions.json` | Session persistence path for `herdr-core-resurrect` |
+| `herdr-core-honoria-polish-dir` | `~/.cache/honoria/herdr/polish` | Directory scanned by `herdr-core-polish-open-report` for saved `report.md` files |
 
 ## Default Keybindings
 
@@ -83,6 +85,13 @@ For local development against a clone, add `:local-repo "~/projects/herdr-core-m
   - `C-c H w` / `C-c H >` — `herdr-core-review-changes` / `herdr-core-handoff-to-terminal`
   - `C-c H s` / `C-c H p` — `herdr-core-send-region` / `herdr-core-paste`
   - `C-c H R` — `herdr-core-resurrect`
+- **Honoria Workflows (`herdr-core-honoria`, only registered when `honoria` is installed)**:
+  - `C-c H P` — `herdr-core-plan-issue` (plan GitHub issue in a worktree)
+  - `C-c H W` — `herdr-core-review-pr` (review GitHub PR in a detached worktree)
+  - `C-c H F` — `herdr-core-remedy-pr` (fetch unresolved PR notes and remediate)
+  - `C-c H L` — `herdr-core-polish-pr` (automated fresh-context PR polish loop in a resident `hc` terminal; `C-u` or transient `-d` for `--no-push`)
+  - `C-c H S` — `herdr-core-polish-pr-stack` (bottom-up cascading PR stack polish loop)
+  - `C-c H O` — `herdr-core-polish-open-report` (open active polish terminal's `report.md` or pick from recent runs in read-only live-updating `markdown-mode` + `compilation-minor-mode` with clickable `file:line` links)
 - **Inside `*hc:...*` terminal buffers**:
   - `C-g` — standard Emacs `keyboard-quit` (use `C-q C-g` to send literal `Ctrl+G` to the terminal)
   - `C-c C-p` — `herdr-core-prompt-open`
@@ -96,6 +105,7 @@ For local development against a clone, add `:local-repo "~/projects/herdr-core-m
   - `n` / `c` / `+` — create space; `r` — rename role; `x` / `d` — kill
   - `p` / `a` / `A` — browse terminal / project / all artifacts
   - `u` — browse `GEMINI.md` / `AGENTS.md` rules; `R` — resurrect sessions
+  - `O` — open polish report for selected terminal or pick from saved runs (when `honoria` is installed)
 
 ## Running Tests
 
