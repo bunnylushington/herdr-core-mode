@@ -1,0 +1,326 @@
+;;; herdr-core-honoria.el --- Honoria workflow integration for herdr-core-mode -*- lexical-binding: t; -*-
+
+;; Copyright (C) 2026
+
+;; Author: Bunny Lushington
+;; Package-Requires: ((emacs "29.1"))
+
+;;; Commentary:
+
+;; Optional Emacs integration for `honoria herdr', streamlining GitHub issue
+;; planning, PR code reviews, PR reviewer-note remediation, and future
+;; Honoria-backed workflows using `honoria' worktrees and `herdr-core' (`hc')
+;; `agy' sessions.
+;;
+;; This module is automatically loaded and exposed by `herdr-core' only when
+;; the `honoria' CLI executable is available.  When `honoria' is not installed,
+;; none of its keybindings or transient sections are exposed.
+
+;;; Code:
+
+(require 'cl-lib)
+(require 'seq)
+(require 'subr-x)
+(require 'transient)
+(require 'herdr-core)
+
+(defgroup herdr-core-honoria nil
+  "Honoria (`honoria herdr') workflow integration for `herdr-core-mode'."
+  :group 'herdr-core)
+
+(defun herdr-core-honoria--find-tool (name &rest extra-dirs)
+  "Locate executable NAME in `exec-path' or EXTRA-DIRS."
+  (or (executable-find name)
+      (seq-find #'file-executable-p
+                (mapcar (lambda (d) (expand-file-name name d)) extra-dirs))
+      name))
+
+(defcustom herdr-core-honoria-hc-executable
+  (or (and (boundp 'herdr-core-executable) herdr-core-executable)
+      (herdr-core-honoria--find-tool "hc" "~/.local/bin" "/opt/homebrew/bin"))
+  "Path or name of the `hc' CLI executable passed via `HONORIA_HC_BIN'."
+  :type '(choice (const nil) string)
+  :group 'herdr-core-honoria)
+
+(defcustom herdr-core-honoria-gh-executable
+  (herdr-core-honoria--find-tool "gh" "/opt/homebrew/bin" "/usr/local/bin" "~/.local/bin")
+  "Path or name of the `gh' CLI executable passed via `HONORIA_GH_BIN'."
+  :type '(choice (const nil) string)
+  :group 'herdr-core-honoria)
+
+(defcustom herdr-core-honoria-repo-dir nil
+  "Optional `HONORIA_REPO_DIR' override passed to `honoria herdr'.
+When nil, inherits `HONORIA_REPO_DIR' from the environment (or
+`honoria-repo-dir' if loaded)."
+  :type '(choice (const :tag "Inherit environment" nil) directory)
+  :group 'herdr-core-honoria)
+
+(defcustom herdr-core-honoria-subcommand '("herdr")
+  "Subcommand arguments prepended when invoking `honoria'."
+  :type '(repeat string)
+  :group 'herdr-core-honoria)
+
+(defvar herdr-core-honoria-keybindings
+  '(("C-c H P" . herdr-core-plan-issue)
+    ("C-c H W" . herdr-core-review-pr)
+    ("C-c H F" . herdr-core-remedy-pr))
+  "Keybindings registered into `herdr-core-mode-map' when `honoria' is available.")
+
+(defvar herdr-core-honoria--transient-registered nil
+  "Non-nil once the Honoria column has been registered on `herdr-core-transient'.")
+
+(defun herdr-core-honoria--process-environment ()
+  "Return `process-environment' with `PATH' and `HONORIA_*' tool overrides."
+  (let* ((honoria-exe (herdr-core-honoria-resolve-executable))
+         (extra (delq nil
+                      (append
+                       (mapcar #'expand-file-name herdr-core-honoria-extra-path)
+                       (mapcar (lambda (exe)
+                                 (when (and (stringp exe) (file-name-directory exe))
+                                   (directory-file-name
+                                    (file-name-directory (expand-file-name exe)))))
+                               (list honoria-exe
+                                     herdr-core-honoria-hc-executable
+                                     herdr-core-honoria-gh-executable)))))
+         (cur-path (or (getenv "PATH") ""))
+         (new-path (string-join (delete-dups (append extra (split-string cur-path path-separator t)))
+                                path-separator))
+         (repo-dir (or herdr-core-honoria-repo-dir
+                       (let ((env-dir (getenv "HONORIA_REPO_DIR")))
+                         (and env-dir (not (string-empty-p env-dir)) env-dir))
+                       (and (boundp 'honoria-repo-dir)
+                            (stringp honoria-repo-dir)
+                            (not (string-empty-p honoria-repo-dir))
+                            honoria-repo-dir)))
+         (env (copy-sequence process-environment)))
+    (let ((process-environment env))
+      (setenv "PATH" new-path)
+      (when (and (stringp repo-dir) (not (string-empty-p repo-dir)))
+        (setenv "HONORIA_REPO_DIR" (expand-file-name repo-dir)))
+      (when (and (stringp herdr-core-honoria-hc-executable)
+                 (not (string-empty-p herdr-core-honoria-hc-executable)))
+        (setenv "HONORIA_HC_BIN"
+                (if (file-name-directory herdr-core-honoria-hc-executable)
+                    (expand-file-name herdr-core-honoria-hc-executable)
+                  herdr-core-honoria-hc-executable)))
+      (when (and (stringp herdr-core-honoria-gh-executable)
+                 (not (string-empty-p herdr-core-honoria-gh-executable)))
+        (setenv "HONORIA_GH_BIN"
+                (if (file-name-directory herdr-core-honoria-gh-executable)
+                    (expand-file-name herdr-core-honoria-gh-executable)
+                  herdr-core-honoria-gh-executable)))
+      process-environment)))
+
+(defun herdr-core-honoria--ensure-executable ()
+  "Return resolved `honoria' executable path or signal a `user-error'."
+  (or (herdr-core-honoria-resolve-executable)
+      (user-error "`honoria' executable not found")))
+
+(defun herdr-core-honoria--build-args (args)
+  "Construct full CLI argument list for `honoria herdr ARGS... --emacs'."
+  (append herdr-core-honoria-subcommand args '("--emacs")))
+
+(defun herdr-core-honoria--run-json (args)
+  "Run `honoria herdr' with ARGS and `--emacs', returning parsed JSON."
+  (let ((exe (herdr-core-honoria--ensure-executable))
+        (process-environment (herdr-core-honoria--process-environment))
+        (default-directory (or (herdr-core--project-root) default-directory)))
+    (with-temp-buffer
+      (let* ((full-args (herdr-core-honoria--build-args args))
+             (exit-code (apply #'call-process exe nil t nil full-args)))
+        (unless (zerop exit-code)
+          (user-error "honoria %s failed (exit %d): %s"
+                      (string-join (append herdr-core-honoria-subcommand args) " ")
+                      exit-code
+                      (string-trim (buffer-string))))
+        (herdr-core--parse-json (buffer-string))))))
+
+(defun herdr-core-honoria-list-workflows ()
+  "Query supported workflows from `honoria herdr workflows --emacs'."
+  (let ((raw (herdr-core-honoria--run-json '("workflows"))))
+    (if (vectorp raw) (append raw nil) raw)))
+
+(defun herdr-core-honoria--default-service (services)
+  "Infer default service name from SERVICES vector/list using current directory."
+  (let* ((dir (expand-file-name
+               (or (when-let* ((tid (herdr-core--get-active-terminal-id))
+                               (term (herdr-core-terminal-get tid)))
+                     (herdr-core--terminal-cwd term))
+                   (herdr-core--project-root)
+                   default-directory)))
+         (best-name nil)
+         (best-len -1))
+    (dolist (svc services)
+      (when-let* ((path (cdr (assoc 'path svc)))
+                  (expanded (file-name-as-directory (expand-file-name path))))
+        (when (and (string-prefix-p expanded (file-name-as-directory dir))
+                   (> (length expanded) best-len))
+          (setq best-len (length expanded)
+                best-name (cdr (assoc 'name svc))))))
+    best-name))
+
+(defun herdr-core-honoria--select-service ()
+  "Prompt user to select a service from `honoria herdr services --emacs'."
+  (let* ((raw (herdr-core-honoria--run-json '("services")))
+         (services (if (vectorp raw) (append raw nil) raw))
+         (names (mapcar (lambda (s) (cdr (assoc 'name s))) services)))
+    (unless names
+      (user-error "No services found via `honoria herdr services'"))
+    (if (= (length names) 1)
+        (car names)
+      (let ((default (herdr-core-honoria--default-service services)))
+        (completing-read
+         (if default (format "Service (default %s): " default) "Service: ")
+         names nil t nil nil default)))))
+
+(defun herdr-core-honoria--format-issue-candidate (iss)
+  "Format issue alist ISS as `(DISPLAY . NUMBER)'."
+  (let* ((num (cdr (assoc 'number iss)))
+         (title (or (cdr (assoc 'title iss)) ""))
+         (labels-vec (cdr (assoc 'labels iss)))
+         (labels (when labels-vec
+                   (mapcar (lambda (l) (cdr (assoc 'name l)))
+                           (if (vectorp labels-vec) (append labels-vec nil) labels-vec))))
+         (label-str (if labels (format " [%s]" (string-join labels ", ")) "")))
+    (cons (format "#%d %s%s" num title label-str) num)))
+
+(defun herdr-core-honoria--format-pr-candidate (pr)
+  "Format PR alist PR as `(DISPLAY . NUMBER)'."
+  (let* ((num (cdr (assoc 'number pr)))
+         (title (or (cdr (assoc 'title pr)) ""))
+         (branch (or (cdr (assoc 'headRefName pr)) "")))
+    (cons (format "#%d %s (%s)" num title branch) num)))
+
+(defun herdr-core-honoria--select-issue (service)
+  "Prompt user to select an open GitHub issue for SERVICE."
+  (let* ((raw (herdr-core-honoria--run-json (list "list" "issues" "--service" service)))
+         (issues (if (vectorp raw) (append raw nil) raw))
+         (choices (mapcar #'herdr-core-honoria--format-issue-candidate issues)))
+    (unless choices
+      (user-error "No open issues found for %s" service))
+    (let ((selected (completing-read (format "Issue (%s): " service)
+                                     (mapcar #'car choices) nil t)))
+      (cdr (assoc selected choices)))))
+
+(defun herdr-core-honoria--select-pr (service prompt-prefix)
+  "Prompt user to select an open GitHub PR for SERVICE using PROMPT-PREFIX."
+  (let* ((raw (herdr-core-honoria--run-json (list "list" "prs" "--service" service)))
+         (prs (if (vectorp raw) (append raw nil) raw))
+         (choices (mapcar #'herdr-core-honoria--format-pr-candidate prs)))
+    (unless choices
+      (user-error "No open PRs found for %s" service))
+    (let ((selected (completing-read (format "%s (%s): " prompt-prefix service)
+                                     (mapcar #'car choices) nil t)))
+      (cdr (assoc selected choices)))))
+
+(defun herdr-core-honoria--dispatch (subcmd args &optional label)
+  "Run `honoria herdr SUBCMD ARGS... --emacs' asynchronously and attach.
+LABEL is an optional human-readable target description for status messages."
+  (let* ((exe (herdr-core-honoria--ensure-executable))
+         (process-environment (herdr-core-honoria--process-environment))
+         (default-directory (or (herdr-core--project-root) default-directory))
+         (full-args (herdr-core-honoria--build-args (cons subcmd args)))
+         (desc (or label (string-join (cons subcmd args) " ")))
+         (out-buf (generate-new-buffer (format " *honoria-herdr-%s*" subcmd))))
+    (message "honoria herdr: running %s (%s)..." subcmd desc)
+    (make-process
+     :name (format "honoria-herdr-%s" subcmd)
+     :buffer out-buf
+     :command (cons exe full-args)
+     :noquery t
+     :sentinel
+     (lambda (proc _event)
+       (when (eq (process-status proc) 'exit)
+         (let ((code (process-exit-status proc))
+               (output (when (buffer-live-p out-buf)
+                         (with-current-buffer out-buf (buffer-string)))))
+           (when (buffer-live-p out-buf)
+             (kill-buffer out-buf))
+           (if (zerop code)
+               (let* ((res (herdr-core--parse-json output))
+                      (tid (cdr (assoc 'terminal res)))
+                      (title (or (cdr (assoc 'title res)) "")))
+                 (herdr-core-terminal-list)
+                 (herdr-core-sidebar-refresh t)
+                 (when (and (stringp tid) (not (string-empty-p tid)))
+                   (herdr-core-attach tid))
+                 (message "honoria herdr: %s dispatched to %s (%s)"
+                          desc (or tid "?") title))
+             (message "honoria herdr %s failed (exit %d): %s"
+                      subcmd code (string-trim (or output ""))))))))))
+
+(defun herdr-core-honoria--dispatch-numbered (subcmd service num &optional new-session-p extra-args)
+  "Dispatch numbered workflow SUBCMD for SERVICE and NUM via `honoria herdr'."
+  (let ((args (append (list service (number-to-string num))
+                      (when new-session-p '("--new"))
+                      extra-args)))
+    (herdr-core-honoria--dispatch subcmd args (format "%s #%d" service num))))
+
+(defun herdr-core-honoria--force-new-p (new-session-p)
+  "Return non-nil if NEW-SESSION-P or transient `--new' option is active."
+  (or new-session-p
+      (and (fboundp 'transient-args)
+           (member "--new" (transient-args 'herdr-core-transient)))))
+
+;;;###autoload
+(defun herdr-core-plan-issue (&optional new-session-p)
+  "Select a GitHub issue and dispatch a planning session in a `honoria' worktree.
+With prefix argument NEW-SESSION-P, always spawn a new `hc' terminal."
+  (interactive "P")
+  (herdr-core-honoria--ensure-executable)
+  (let* ((service (herdr-core-honoria--select-service))
+         (issue-num (herdr-core-honoria--select-issue service)))
+    (herdr-core-honoria--dispatch-numbered
+     "plan-issue" service issue-num
+     (herdr-core-honoria--force-new-p new-session-p))))
+
+;;;###autoload
+(defun herdr-core-review-pr (&optional new-session-p)
+  "Select a GitHub PR and dispatch a code review session in a `honoria' worktree.
+With prefix argument NEW-SESSION-P, always spawn a new `hc' terminal."
+  (interactive "P")
+  (herdr-core-honoria--ensure-executable)
+  (let* ((service (herdr-core-honoria--select-service))
+         (pr-num (herdr-core-honoria--select-pr service "Review PR")))
+    (herdr-core-honoria--dispatch-numbered
+     "review-pr" service pr-num
+     (herdr-core-honoria--force-new-p new-session-p))))
+
+;;;###autoload
+(defun herdr-core-remedy-pr (&optional new-session-p)
+  "Select a GitHub PR, fetch reviewer notes, and dispatch a remediation session.
+With prefix argument NEW-SESSION-P, always spawn a new `hc' terminal."
+  (interactive "P")
+  (herdr-core-honoria--ensure-executable)
+  (let* ((service (herdr-core-honoria--select-service))
+         (pr-num (herdr-core-honoria--select-pr service "Remedy PR")))
+    (herdr-core-honoria--dispatch-numbered
+     "remedy-pr" service pr-num
+     (herdr-core-honoria--force-new-p new-session-p))))
+
+(defun herdr-core-honoria-teardown ()
+  "Remove Honoria workflow keybindings from `herdr-core-mode-map'."
+  (dolist (binding herdr-core-honoria-keybindings)
+    (define-key herdr-core-mode-map (kbd (car binding)) nil)))
+
+(defun herdr-core-honoria-setup ()
+  "Register Honoria keybindings and transient section when `honoria' is available.
+When `honoria' is not available, ensures no Honoria keybindings are exposed."
+  (if (not (herdr-core-honoria-available-p))
+      (herdr-core-honoria-teardown)
+    (dolist (binding herdr-core-honoria-keybindings)
+      (define-key herdr-core-mode-map (kbd (car binding)) (cdr binding)))
+    (unless herdr-core-honoria--transient-registered
+      (transient-append-suffix 'herdr-core-transient '(0 3)
+        ["Honoria Workflows"
+         :if herdr-core-honoria-available-p
+         ("-n" "Force new hc terminal" "--new")
+         ("P"  "Plan GitHub Issue"     herdr-core-plan-issue)
+         ("W"  "Review GitHub PR"      herdr-core-review-pr)
+         ("F"  "Remedy PR Notes"       herdr-core-remedy-pr)])
+      (setq herdr-core-honoria--transient-registered t))))
+
+(herdr-core-honoria-setup)
+
+(provide 'herdr-core-honoria)
+;;; herdr-core-honoria.el ends here

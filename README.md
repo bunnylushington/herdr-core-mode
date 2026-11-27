@@ -19,6 +19,7 @@ Native Emacs client and workspace manager for [`herdr-core`](https://herdr.dev/c
 - **Terminal**: [`ghostel`](https://github.com/dakra/ghostel)
 - **Optional**:
   - `agy` (Antigravity CLI) for `herdr-core-agy`
+  - `honoria` (`honoria herdr`) + `gh` for `herdr-core-honoria` (`herdr-core-plan-issue`, `herdr-core-review-pr`, `herdr-core-remedy-pr`); automatically hidden when `honoria` is not installed
   - `posframe` for `herdr-core-status-posframe`
   - `markdown-mode` for `*herdr-core-prompt*`
   - `consult` + `rg` for `herdr-core-agy-search-artifacts`
@@ -31,7 +32,7 @@ Native Emacs client and workspace manager for [`herdr-core`](https://herdr.dev/c
 (use-package herdr-core
   :straight (:host github
              :repo "bunnylushington/herdr-core-mode"
-             :files ("herdr-core.el" "herdr-core-agy.el"))
+             :files ("herdr-core.el" "herdr-core-agy.el" "herdr-core-honoria.el"))
   :if (executable-find "hc")
   :bind (("H-c" . herdr-core-transient)
          ("H-j" . herdr-core-focus-agent)
@@ -83,11 +84,13 @@ For local development against a clone, add `:local-repo "~/projects/herdr-core-m
   - `C-c H s` / `C-c H p` — `herdr-core-send-region` / `herdr-core-paste`
   - `C-c H R` — `herdr-core-resurrect`
 - **Inside `*hc:...*` terminal buffers**:
+  - `C-g` — standard Emacs `keyboard-quit` (use `C-q C-g` to send literal `Ctrl+G` to the terminal)
   - `C-c C-p` — `herdr-core-prompt-open`
   - `C-c C-s` / `M-o` — `herdr-core-toggle-sidebar-focus`
   - `C-x n` / `C-x p` — next / previous session
-  - `C-x 3` / `C-x 2` — split & spawn sibling terminal
   - `C-x k` — kill terminal
+  - `C-x 2` / `C-x 3` — standard Emacs window splits (pass through)
+  - `<prior>` / `<next>` (Page Up / Page Down) — forwarded directly to `ghostel`/`hc` (overrides global scroll minor modes when live)
 - **Inside `*herdr-core-sidebar*`**:
   - `RET` / `l` / `SPC` — visit / preview terminal
   - `n` / `c` / `+` — create space; `r` — rename role; `x` / `d` — kill

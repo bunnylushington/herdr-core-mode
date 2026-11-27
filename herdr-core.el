@@ -32,6 +32,7 @@
 (require 'subr-x)
 
 (declare-function ghostel-exec "ghostel")
+(declare-function ghostel--send-event "ghostel")
 (declare-function ghostel-send-key "ghostel")
 (declare-function ghostel-send-string "ghostel")
 (declare-function herdr-core-agy-import-recent-output "herdr-core-agy")
@@ -61,6 +62,38 @@
   "Path to the `hc' (`herdr-core') executable."
   :type 'string
   :group 'herdr-core)
+
+(defcustom herdr-core-honoria-executable nil
+  "Path or name of the `honoria' CLI executable.
+When nil, `herdr-core-honoria-available-p' searches `exec-path' and
+`herdr-core-honoria-extra-path' for `honoria'.  Set to \"\" to disable
+Honoria integration explicitly."
+  :type '(choice (const :tag "Auto-detect" nil) string)
+  :group 'herdr-core)
+
+(defcustom herdr-core-honoria-extra-path
+  '("~/.local/bin" "/opt/homebrew/bin" "/usr/local/bin")
+  "Additional directories searched for `honoria' and prepended to `PATH'."
+  :type '(repeat directory)
+  :group 'herdr-core)
+
+(defun herdr-core-honoria-resolve-executable ()
+  "Return resolved path to the `honoria' CLI executable, or nil if unavailable."
+  (let ((exe (if (null herdr-core-honoria-executable)
+                 "honoria"
+               herdr-core-honoria-executable)))
+    (when (and (stringp exe) (not (string-empty-p exe)))
+      (if (file-name-directory exe)
+          (let ((expanded (expand-file-name exe)))
+            (and (file-executable-p expanded) expanded))
+        (or (executable-find exe)
+            (seq-find #'file-executable-p
+                      (mapcar (lambda (d) (expand-file-name exe d))
+                              herdr-core-honoria-extra-path)))))))
+
+(defun herdr-core-honoria-available-p ()
+  "Return non-nil when the `honoria' CLI executable is available."
+  (and (herdr-core-honoria-resolve-executable) t))
 
 (defcustom herdr-core-active-backend 'agy
   "The active agent backend for `herdr-core-mode'."
@@ -118,6 +151,24 @@ The frame is named \"Herdr Core Command Center\"."
 
 (defvar herdr-core--terminals-cache nil
   "Cached list of terminal alists from `hc ls --json' / `hc events --json'.")
+
+(defvar herdr-core--terminal-details-cache (make-hash-table :test #'equal)
+  "Cache mapping terminal address -> `(TIMESTAMP . FULL-ALIST)' from `hc get'.")
+
+(defvar herdr-core--terminal-details-inflight (make-hash-table :test #'equal)
+  "Set of terminal addresses currently being fetched asynchronously via `hc get'.")
+
+(defvar herdr-core--detail-cache-ttl 30.0
+  "Seconds before a cached `hc get --json' entry is refreshed in the background.")
+
+(defvar herdr-core--events-refresh-inflight nil
+  "Non-nil while an asynchronous `hc ls --json' refresh is running.")
+
+(defvar herdr-core--events-refresh-pending nil
+  "Non-nil when another event arrived while an async refresh was in flight.")
+
+(defvar herdr-core--sidebar-rerender-timer nil
+  "Short debounce timer for non-blocking sidebar re-renders after async updates.")
 
 (defvar herdr-core--focused-terminal-id nil
   "Address (e.g. \"t1\") of the most recently focused `herdr-core' terminal in Emacs.")
@@ -250,7 +301,46 @@ The frame is named \"Herdr Core Command Center\"."
       (when (zerop exit-code)
         (herdr-core--parse-json (buffer-string))))))
 
+(defun herdr-core--run-cli-async (args-list callback)
+  "Run `herdr-core-executable' with ARGS-LIST asynchronously.
+Calls CALLBACK with the parsed JSON result (or nil on failure)."
+  (let ((out-buf (generate-new-buffer " *hc-cli-async*")))
+    (condition-case nil
+        (make-process
+         :name (format "hc-%s" (or (car args-list) "cli"))
+         :buffer out-buf
+         :command (cons herdr-core-executable args-list)
+         :noquery t
+         :sentinel
+         (lambda (proc _event)
+           (when (memq (process-status proc) '(exit signal))
+             (let* ((ok (and (eq (process-status proc) 'exit)
+                             (zerop (process-exit-status proc))))
+                    (raw (when (and ok (buffer-live-p out-buf))
+                           (with-current-buffer out-buf (buffer-string)))))
+               (when (buffer-live-p out-buf)
+                 (kill-buffer out-buf))
+               (funcall callback (and raw (herdr-core--parse-json raw)))))))
+      (error
+       (when (buffer-live-p out-buf)
+         (kill-buffer out-buf))
+       (funcall callback nil)))))
+
 ;; --- Terminal Discovery & Label Helpers ---
+
+(defun herdr-core--prune-terminal-details (live-terms)
+  "Remove cached detail entries for terminals not present in LIVE-TERMS."
+  (let ((live-set (make-hash-table :test #'equal)))
+    (dolist (it live-terms)
+      (when-let* ((addr (cdr (assoc 'address it))))
+        (puthash addr t live-set)))
+    (let ((stale nil))
+      (maphash (lambda (k _v)
+                 (unless (gethash k live-set)
+                   (push k stale)))
+               herdr-core--terminal-details-cache)
+      (dolist (k stale)
+        (remhash k herdr-core--terminal-details-cache)))))
 
 (defun herdr-core-terminal-list (&optional include-finished)
   "Return list of terminal alists from `herdr-core'.
@@ -259,16 +349,93 @@ Unless INCLUDE-FINISHED is non-nil, only returns live terminals."
                    '("ls" "--json" "--all")
                  '("ls" "--json")))
          (data (herdr-core--run-cli args))
-         (terms (cdr (assoc 'terminals data))))
-    (setq herdr-core--terminals-cache
-          (if include-finished
-              (seq-filter (lambda (it) (string= (cdr (assoc 'state it)) "live")) terms)
-            terms))
+         (terms (cdr (assoc 'terminals data)))
+         (live (if include-finished
+                   (seq-filter (lambda (it) (string= (cdr (assoc 'state it)) "live")) terms)
+                 terms)))
+    (setq herdr-core--terminals-cache live)
+    (herdr-core--prune-terminal-details live)
     terms))
+
+(defun herdr-core-terminal-list-async (callback &optional include-finished)
+  "Fetch live terminals from `herdr-core' asynchronously and pass them to CALLBACK."
+  (let ((args (if include-finished
+                  '("ls" "--json" "--all")
+                '("ls" "--json"))))
+    (herdr-core--run-cli-async
+     args
+     (lambda (data)
+       (if (null data)
+           (funcall callback nil)
+         (let* ((terms (cdr (assoc 'terminals data)))
+                (live (if include-finished
+                          (seq-filter (lambda (it) (string= (cdr (assoc 'state it)) "live")) terms)
+                        terms)))
+           (setq herdr-core--terminals-cache live)
+           (herdr-core--prune-terminal-details live)
+           (funcall callback terms)))))))
 
 (defun herdr-core-terminal-get (terminal-id)
   "Return the full terminal record alist for TERMINAL-ID via `hc get --json'."
-  (herdr-core--run-cli (list "get" "--json" terminal-id)))
+  (let ((res (herdr-core--run-cli (list "get" "--json" terminal-id))))
+    (when (and res (stringp terminal-id))
+      (puthash terminal-id (cons (float-time) res) herdr-core--terminal-details-cache))
+    res))
+
+(defun herdr-core--schedule-sidebar-rerender ()
+  "Schedule a cheap, non-blocking sidebar re-render from cached state."
+  (when (and (get-buffer "*herdr-core-sidebar*")
+             (not (timerp herdr-core--sidebar-rerender-timer)))
+    (setq herdr-core--sidebar-rerender-timer
+          (run-at-time 0.05 nil
+                       (lambda ()
+                         (setq herdr-core--sidebar-rerender-timer nil)
+                         (when (and herdr-core--terminals-cache
+                                    (get-buffer "*herdr-core-sidebar*"))
+                           (herdr-core--render-sidebar-buffer
+                            (get-buffer "*herdr-core-sidebar*")
+                            herdr-core--terminals-cache)
+                           (herdr-core--enforce-sidebar-width)))))))
+
+(defun herdr-core--fetch-terminal-detail-async (addr)
+  "Fetch `hc get --json ADDR' asynchronously into the detail cache."
+  (when (and (stringp addr)
+             (not (string-empty-p addr))
+             (not (gethash addr herdr-core--terminal-details-inflight)))
+    (puthash addr t herdr-core--terminal-details-inflight)
+    (herdr-core--run-cli-async
+     (list "get" "--json" addr)
+     (lambda (full)
+       (remhash addr herdr-core--terminal-details-inflight)
+       (when full
+         (puthash addr (cons (float-time) full) herdr-core--terminal-details-cache)
+         (herdr-core--schedule-sidebar-rerender))))))
+
+(defun herdr-core--merge-terminal-detail (term)
+  "Enrich `hc ls' record TERM with cached `hc get' details without blocking.
+If cached details are missing or stale, schedules an asynchronous fetch and
+returns the best data currently available."
+  (let ((addr (cdr (assoc 'address term))))
+    (cond
+     ((or (null addr) (assoc 'labels term))
+      (when (and addr (assoc 'labels term))
+        (puthash addr (cons (float-time) term) herdr-core--terminal-details-cache))
+      term)
+     (t
+      (let* ((entry (gethash addr herdr-core--terminal-details-cache))
+             (now (float-time))
+             (stale (or (null entry)
+                        (>= (- now (car entry)) herdr-core--detail-cache-ttl))))
+        (when stale
+          (herdr-core--fetch-terminal-detail-async addr))
+        (if (null entry)
+            term
+          ;; Overlay fresh `hc ls' fields onto the cached full `hc get' record.
+          (let ((merged (copy-alist (cdr entry))))
+            (dolist (k '(status state turn cwd name agent))
+              (when-let* ((pair (assoc k term)))
+                (setf (alist-get k merged) (cdr pair))))
+            merged)))))))
 
 (defun herdr-core--terminal-label (term key)
   "Return string value of label KEY on TERM alist, or nil."
@@ -346,9 +513,7 @@ Handles both `hc ls --json' (where `status' is a string) and
     (dolist (term terms)
       (when (string= (or (cdr (assoc 'state term)) "live") "live")
         (let* ((addr (cdr (assoc 'address term)))
-               (full (or (and addr (null (assoc 'labels term))
-                              (herdr-core-terminal-get addr))
-                         term))
+               (full (herdr-core--merge-terminal-detail term))
                (project (herdr-core--terminal-project full))
                (cwd (herdr-core--terminal-cwd full))
                (name (cdr (assoc 'name full)))
@@ -361,11 +526,21 @@ Handles both `hc ls --json' (where `status' is a string) and
                (session-id (or (herdr-core--terminal-label full 'agy_session)
                                (and sid-fn (ignore-errors (funcall sid-fn full))))))
           (when (and session-id (stringp addr) (not (string-empty-p session-id)))
-            ;; Cache the discovered session-id as a label on the hc terminal
+            ;; Cache the discovered session-id as a label on the hc terminal asynchronously
             (unless (equal (herdr-core--terminal-label full 'agy_session) session-id)
+              (when-let* ((cached (gethash addr herdr-core--terminal-details-cache)))
+                (let* ((rec (copy-alist (cdr cached)))
+                       (labels (copy-alist (cdr (assoc 'labels rec)))))
+                  (setf (alist-get 'agy_session labels) session-id)
+                  (setf (alist-get 'labels rec) labels)
+                  (puthash addr (cons (car cached) rec) herdr-core--terminal-details-cache)))
               (ignore-errors
-                (call-process herdr-core-executable nil nil nil
-                              "label" addr (format "agy_session=%s" session-id))))
+                (make-process
+                 :name (format "hc-label-%s" addr)
+                 :buffer nil
+                 :command (list herdr-core-executable "label" addr
+                                (format "agy_session=%s" session-id))
+                 :noquery t)))
             (push `((address . ,addr)
                     (name . ,name)
                     (project . ,project)
@@ -569,10 +744,34 @@ With prefix RUN, submit it immediately."
                      (string= herdr-core--buffer-terminal-id terminal-id))))
             (buffer-list)))
 
+(defun herdr-core-terminal--copy-or-readonly-p ()
+  "Return non-nil when the current `ghostel' buffer is in copy/emacs mode."
+  (or (memq (bound-and-true-p ghostel--input-mode) '(copy emacs))
+      (and buffer-read-only
+           (not (memq (bound-and-true-p ghostel--input-mode) '(semi-char char))))))
+
+(defun herdr-core-terminal-send-page-key ()
+  "Forward Page Up / Page Down events to the `ghostel'/`hc' process.
+Overrides global minor modes (such as `pixel-scroll-precision-mode') that
+would otherwise intercept `<prior>' and `<next>' before `ghostel' sees them.
+In `ghostel' copy/emacs read-only mode, falls back to Emacs scrolling."
+  (interactive)
+  (let ((base (event-basic-type last-command-event)))
+    (cond
+     ((herdr-core-terminal--copy-or-readonly-p)
+      (if (eq base 'prior)
+          (scroll-down-command)
+        (scroll-up-command)))
+     ((fboundp 'ghostel--send-event)
+      (ghostel--send-event))
+     ((fboundp 'ghostel-send-key)
+      (ghostel-send-key (if (eq base 'prior) "prior" "next")))
+     (t
+      (user-error "Cannot forward key: `ghostel' is not loaded")))))
+
 (defvar herdr-core-terminal-mode-map
   (let ((map (make-sparse-keymap)))
-    (define-key map (kbd "C-x 3") #'herdr-core-buffer-split-right)
-    (define-key map (kbd "C-x 2") #'herdr-core-buffer-split-down)
+    (define-key map (kbd "C-g") #'keyboard-quit)
     (define-key map (kbd "C-x k") #'herdr-core-buffer-kill-terminal)
     (define-key map (kbd "C-c C-s") #'herdr-core-toggle-sidebar-focus)
     (define-key map (kbd "C-x h") #'herdr-core-focus-sidebar)
@@ -583,6 +782,13 @@ With prefix RUN, submit it immediately."
     (define-key map (kbd "C-x <up>") #'herdr-core-prev-session)
     (define-key map (kbd "M-o") #'herdr-core-toggle-sidebar-focus)
     (define-key map (kbd "C-c C-p") #'herdr-core-prompt-open)
+    ;; Ensure Page Up / Page Down reach ghostel/herdr instead of being
+    ;; intercepted by global minor modes (e.g. `pixel-scroll-precision-mode').
+    (dolist (key '("<prior>" "<next>"
+                   "S-<prior>" "S-<next>"
+                   "C-<prior>" "C-<next>"
+                   "M-<prior>" "M-<next>"))
+      (define-key map (kbd key) #'herdr-core-terminal-send-page-key))
     map)
   "Keymap for `herdr-core-terminal-mode'.")
 
@@ -986,9 +1192,7 @@ DIRECTION-LABEL is used in the status message (e.g. \"right\" or \"bottom\")."
                                   'herdr-core-project proj))
               (dolist (t-item proj-terms)
                 (let* ((addr (cdr (assoc 'address t-item)))
-                       (full (or (and (null (assoc 'labels t-item))
-                                      (herdr-core-terminal-get addr))
-                                 t-item))
+                       (full (herdr-core--merge-terminal-detail t-item))
                        (status (herdr-core--effective-status full))
                        (fmt (herdr-core--format-status status))
                        (icon (car fmt))
@@ -1317,6 +1521,7 @@ Uses LABEL, CWD, and optional AGENT-NAME."
                     (if (string-empty-p role-name)
                         "role="
                       (format "role=%s" role-name)))
+      (remhash tid herdr-core--terminal-details-cache)
       (when-let* ((buf (herdr-core--find-terminal-buffer tid)))
         (with-current-buffer buf
           (ignore-errors
@@ -1590,32 +1795,43 @@ Uses LABEL, CWD, and optional AGENT-NAME."
              (target-win (if (eq major-mode 'herdr-core-sidebar-mode)
                              (herdr-core--main-terminal-window)
                            (selected-window)))
-             (buf (get-buffer-create "*herdr-core-prompt*")))
-        (when term-input
-          (herdr-core--clear-terminal-input tid))
-        (with-current-buffer buf
-          (remove-hook 'after-change-functions #'herdr-core-prompt--save-draft-hook t)
-          (erase-buffer)
-          (if (fboundp 'markdown-mode)
-              (markdown-mode)
-            (text-mode))
-          (herdr-core-prompt-mode 1)
-          (visual-line-mode 1)
-          (setq-local herdr-core--prompt-target-terminal tid)
-          (setq-local herdr-core-prompt--history-index nil)
-          (setq-local herdr-core-prompt--saved-draft "")
-          (insert (format "<!-- Target: %s. C-c C-c to send, C-c C-k to cancel, M-p/M-n for history. -->\n\n" disp))
-          (when initial-text
-            (insert initial-text)
-            (goto-char (point-max)))
-          (add-hook 'after-change-functions #'herdr-core-prompt--save-draft-hook nil t))
-        (let ((window (or (ignore-errors (split-window target-win -15 'below))
-                          (ignore-errors (split-window target-win nil 'below)))))
-          (if (window-live-p window)
+             (buf (get-buffer-create "*herdr-core-prompt*"))
+             (existing-win (get-buffer-window buf))
+             (same-target (and (window-live-p existing-win)
+                               (equal (buffer-local-value
+                                       'herdr-core--prompt-target-terminal buf)
+                                      tid))))
+        (if same-target
+            (select-window existing-win)
+          (when term-input
+            (herdr-core--clear-terminal-input tid))
+          (with-current-buffer buf
+            (remove-hook 'after-change-functions #'herdr-core-prompt--save-draft-hook t)
+            (erase-buffer)
+            (if (fboundp 'markdown-mode)
+                (markdown-mode)
+              (text-mode))
+            (herdr-core-prompt-mode 1)
+            (visual-line-mode 1)
+            (setq-local herdr-core--prompt-target-terminal tid)
+            (setq-local herdr-core-prompt--history-index nil)
+            (setq-local herdr-core-prompt--saved-draft "")
+            (insert (format "<!-- Target: %s. C-c C-c to send, C-c C-k to cancel, M-p/M-n for history. -->\n\n" disp))
+            (when initial-text
+              (insert initial-text)
+              (goto-char (point-max)))
+            (add-hook 'after-change-functions #'herdr-core-prompt--save-draft-hook nil t))
+          (if (window-live-p existing-win)
               (progn
-                (select-window window)
+                (select-window existing-win)
                 (switch-to-buffer buf))
-            (pop-to-buffer buf)))))))
+            (let ((window (or (ignore-errors (split-window target-win -15 'below))
+                              (ignore-errors (split-window target-win nil 'below)))))
+              (if (window-live-p window)
+                  (progn
+                    (select-window window)
+                    (switch-to-buffer buf))
+                (pop-to-buffer buf)))))))))
 
 (defun herdr-core-prompt-send ()
   "Submit the prompt in `*herdr-core-prompt*' to its target `hc' terminal."
@@ -1696,6 +1912,31 @@ Uses LABEL, CWD, and optional AGENT-NAME."
 (defvar herdr-core--git-branch-cache (make-hash-table :test #'equal)
   "Cache mapping directory path -> `(TIMESTAMP . BRANCH)' for 5 seconds.")
 
+(defun herdr-core--read-git-head (dir)
+  "Read the Git branch name for DIR from `.git/HEAD' without spawning git.
+Handles standard repos and Git worktrees (`.git' file with `gitdir:')."
+  (when-let* ((root (locate-dominating-file dir ".git"))
+              (dot-git (expand-file-name ".git" root))
+              (git-dir
+               (cond
+                ((file-directory-p dot-git) dot-git)
+                ((file-readable-p dot-git)
+                 (with-temp-buffer
+                   (insert-file-contents dot-git nil 0 512)
+                   (when (re-search-forward "^gitdir:[ \t]*\\(.+\\)$" nil t)
+                     (let ((target (string-trim (match-string 1))))
+                       (if (file-name-absolute-p target)
+                           target
+                         (expand-file-name target root))))))))
+              (head-file (expand-file-name "HEAD" git-dir))
+              (_ (file-readable-p head-file)))
+    (with-temp-buffer
+      (insert-file-contents head-file nil 0 256)
+      (goto-char (point-min))
+      (when (looking-at "^ref:[ \t]*refs/heads/\\(.+\\)$")
+        (let ((br (string-trim (match-string 1))))
+          (and (not (string-empty-p br)) br))))))
+
 (defun herdr-core--git-branch (dir)
   "Return the current Git branch name in DIR, or nil."
   (when (and dir (file-directory-p dir))
@@ -1704,15 +1945,7 @@ Uses LABEL, CWD, and optional AGENT-NAME."
            (now (float-time)))
       (if (and cached (< (- now (car cached)) 5.0))
           (cdr cached)
-        (let* ((default-directory dir)
-               (branch
-                (with-temp-buffer
-                  (when (zerop (call-process "git" nil t nil
-                                             "rev-parse" "--abbrev-ref" "HEAD"))
-                    (let ((br (string-trim (buffer-string))))
-                      (and (not (string-empty-p br))
-                           (not (string= br "HEAD"))
-                           br))))))
+        (let ((branch (ignore-errors (herdr-core--read-git-head dir))))
           (puthash norm (cons now branch) herdr-core--git-branch-cache)
           branch)))))
 
@@ -1958,20 +2191,33 @@ terminal is still live, it is offered as the default; otherwise
            "] "))
     (force-mode-line-update t)))
 
+(defun herdr-core--apply-events-refresh (terms)
+  "Apply fetched live TERMS to tab-bar, sidebar, and session cache."
+  (herdr-core--format-tab-bar-from-terminals terms)
+  (herdr-core-sidebar-refresh)
+  (herdr-core--persist-sessions terms))
+
 (defun herdr-core--flush-events-refresh ()
-  "Fetch live terminals once and update tab-bar, sidebar, and session cache."
+  "Fetch live terminals asynchronously and update tab-bar, sidebar, and sessions."
   (setq herdr-core--events-refresh-timer nil)
-  (let ((terms (herdr-core-terminal-list)))
-    (herdr-core--format-tab-bar-from-terminals terms)
-    (herdr-core-sidebar-refresh)
-    (herdr-core--persist-sessions terms)))
+  (if herdr-core--events-refresh-inflight
+      (setq herdr-core--events-refresh-pending t)
+    (setq herdr-core--events-refresh-inflight t)
+    (herdr-core-terminal-list-async
+     (lambda (terms)
+       (setq herdr-core--events-refresh-inflight nil)
+       (when terms
+         (herdr-core--apply-events-refresh terms))
+       (when herdr-core--events-refresh-pending
+         (setq herdr-core--events-refresh-pending nil)
+         (herdr-core--schedule-events-refresh))))))
 
 (defun herdr-core--schedule-events-refresh ()
   "Debounce `hc events --json' refreshes across rapid event bursts."
   (when (timerp herdr-core--events-refresh-timer)
     (cancel-timer herdr-core--events-refresh-timer))
   (setq herdr-core--events-refresh-timer
-        (run-at-time 0.15 nil #'herdr-core--flush-events-refresh)))
+        (run-at-time 0.25 nil #'herdr-core--flush-events-refresh)))
 
 (defun herdr-core--handle-event-json (event-alist)
   "Process a single parsed JSON line EVENT-ALIST from `hc events --json'."
@@ -2132,4 +2378,9 @@ terminal is still live, it is offered as the default; otherwise
     ("u"   "Browse Rules (GEMINI/AGENTS)" herdr-core-agy-browse-rules)]])
 
 (provide 'herdr-core)
+
+(when (and (herdr-core-honoria-available-p)
+           (locate-library "herdr-core-honoria"))
+  (require 'herdr-core-honoria nil t))
+
 ;;; herdr-core.el ends here

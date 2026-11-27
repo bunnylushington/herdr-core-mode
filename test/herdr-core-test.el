@@ -6,6 +6,7 @@
 (require 'cl-lib)
 (require 'herdr-core)
 (require 'herdr-core-agy)
+(require 'herdr-core-honoria)
 
 (ert-deftest herdr-core-test-rpc-request-and-json-parse ()
   "Verify JSON-RPC 2.0 request serialization and terminal.list response parsing."
@@ -82,17 +83,20 @@
 
 (ert-deftest herdr-core-test-events-filter-and-tab-bar ()
   "Verify streaming JSON lines from `hc events --json' update the tab-bar indicator."
-  (let ((herdr-core--focused-terminal-id "t1"))
-    (cl-letf (((symbol-function 'herdr-core-terminal-list)
-               (lambda (&rest _)
-                 '(((address . "t1")
-                    (state . "live")
-                    (status . "working")
-                    (labels . ((project . ".emacs.d"))))
-                   ((address . "t2")
-                    (state . "live")
-                    (status . "idle")
-                    (labels . ((project . "tollbooth")))))))
+  (let ((herdr-core--focused-terminal-id "t1")
+        (herdr-core--events-refresh-inflight nil)
+        (herdr-core--events-refresh-pending nil))
+    (cl-letf (((symbol-function 'herdr-core-terminal-list-async)
+               (lambda (cb &optional _)
+                 (funcall cb
+                          '(((address . "t1")
+                             (state . "live")
+                             (status . "working")
+                             (labels . ((project . ".emacs.d"))))
+                            ((address . "t2")
+                             (state . "live")
+                             (status . "idle")
+                             (labels . ((project . "tollbooth"))))))))
               ((symbol-function 'herdr-core--persist-sessions)
                (lambda (&rest _) nil)))
       (setq herdr-core--events-partial ""
@@ -392,6 +396,185 @@
           (goto-char (point-min))
           (search-forward "feat/sidebar-branch")
           (should (equal (get-text-property (point) 'herdr-core-address) "t1")))))))
+
+(ert-deftest herdr-core-test-honoria-candidate-formatting-and-args ()
+  "Verify `herdr-core-honoria' formats issue/PR candidates, resolves defaults, and builds args."
+  (let* ((iss '((number . 42)
+                (title . "Fix token refresh")
+                (labels . [((name . "bug")) ((name . "auth"))])))
+         (pr '((number . 101)
+               (title . "Add rate limit")
+               (headRefName . "feat/rate-limit")))
+         (services `[((name . "factotum") (path . "/tmp/ws/factotum"))
+                     ((name . "brinkley") (path . "/tmp/ws/factotum/brinkley"))
+                     ((name . "tollbooth") (path . "/tmp/ws/tollbooth"))]))
+    (should (equal (herdr-core-honoria--format-issue-candidate iss)
+                   '("#42 Fix token refresh [bug, auth]" . 42)))
+    (should (equal (herdr-core-honoria--format-pr-candidate pr)
+                   '("#101 Add rate limit (feat/rate-limit)" . 101)))
+    (should (equal (herdr-core-honoria--build-args '("plan-issue" "factotum" "42"))
+                   '("herdr" "plan-issue" "factotum" "42" "--emacs")))
+    (let ((default-directory "/tmp/ws/factotum/lib"))
+      (cl-letf (((symbol-function 'herdr-core--get-active-terminal-id) (lambda () nil))
+                ((symbol-function 'herdr-core--project-root) (lambda () nil)))
+        (should (equal (herdr-core-honoria--default-service (append services nil))
+                       "factotum"))))
+    ;; Longest path prefix wins (brinkley inside factotum)
+    (let ((default-directory "/tmp/ws/factotum/brinkley/cmd"))
+      (cl-letf (((symbol-function 'herdr-core--get-active-terminal-id) (lambda () nil))
+                ((symbol-function 'herdr-core--project-root) (lambda () nil)))
+        (should (equal (herdr-core-honoria--default-service (append services nil))
+                       "brinkley"))))
+    (cl-letf (((symbol-function 'transient-args) (lambda (_prefix) '("--new"))))
+      (should (herdr-core-honoria--force-new-p nil)))
+    (cl-letf (((symbol-function 'transient-args) (lambda (_prefix) nil)))
+      (should-not (herdr-core-honoria--force-new-p nil))
+      (should (herdr-core-honoria--force-new-p t)))))
+
+(ert-deftest herdr-core-test-honoria-gating-when-unavailable ()
+  "Verify Honoria keybindings and availability are suppressed when `honoria' is absent."
+  (let ((herdr-core-honoria-executable "")
+        (orig-map (copy-keymap herdr-core-mode-map)))
+    (unwind-protect
+        (progn
+          (should-not (herdr-core-honoria-available-p))
+          (herdr-core-honoria-setup)
+          (should-not (lookup-key herdr-core-mode-map (kbd "C-c H P")))
+          (should-not (lookup-key herdr-core-mode-map (kbd "C-c H W")))
+          (should-not (lookup-key herdr-core-mode-map (kbd "C-c H F")))
+          (should-error (herdr-core-honoria--ensure-executable) :type 'user-error))
+      (setq herdr-core-mode-map orig-map)))
+  ;; When explicitly pointing at a real executable (e.g. /bin/sh), integration activates
+  (let ((herdr-core-honoria-executable "/bin/sh")
+        (orig-map (copy-keymap herdr-core-mode-map)))
+    (unwind-protect
+        (progn
+          (should (herdr-core-honoria-available-p))
+          (herdr-core-honoria-setup)
+          (should (eq (lookup-key herdr-core-mode-map (kbd "C-c H P")) #'herdr-core-plan-issue))
+          (should (eq (lookup-key herdr-core-mode-map (kbd "C-c H W")) #'herdr-core-review-pr))
+          (should (eq (lookup-key herdr-core-mode-map (kbd "C-c H F")) #'herdr-core-remedy-pr)))
+      (setq herdr-core-mode-map orig-map))))
+
+(ert-deftest herdr-core-test-terminal-split-passthrough-and-page-keys ()
+  "Verify `C-x 2'/`C-x 3' pass through to Emacs and `<prior>'/`<next>' forward to ghostel."
+  (require 'pixel-scroll)
+  ;; Window split keys must not be hijacked in `herdr-core-terminal-mode-map'
+  (should-not (lookup-key herdr-core-terminal-mode-map (kbd "C-x 2")))
+  (should-not (lookup-key herdr-core-terminal-mode-map (kbd "C-x 3")))
+  (with-temp-buffer
+    (setq-local herdr-core--buffer-terminal-id "t1")
+    (herdr-core--setup-terminal-buffer-keys)
+    (let ((pixel-scroll-precision-mode t))
+      ;; Even with `pixel-scroll-precision-mode' enabled, Page Up/Down resolve to
+      ;; `herdr-core-terminal-send-page-key' via `minor-mode-overriding-map-alist'.
+      (should (eq (key-binding (kbd "<prior>")) #'herdr-core-terminal-send-page-key))
+      (should (eq (key-binding (kbd "<next>")) #'herdr-core-terminal-send-page-key))
+      (should (eq (key-binding (kbd "C-x 2")) #'split-window-below))
+      (should (eq (key-binding (kbd "C-x 3")) #'split-window-right)))
+    ;; Forwarding invokes `ghostel--send-event' in live terminal mode
+    (let ((sent 0)
+          (scrolled nil))
+      (setq-local ghostel--input-mode 'semi-char)
+      (cl-letf (((symbol-function 'ghostel--send-event) (lambda () (cl-incf sent)))
+                ((symbol-function 'scroll-down-command) (lambda (&rest _) (setq scrolled 'down)))
+                ((symbol-function 'scroll-up-command) (lambda (&rest _) (setq scrolled 'up))))
+        (let ((last-command-event 'prior))
+          (herdr-core-terminal-send-page-key))
+        (let ((last-command-event 'next))
+          (herdr-core-terminal-send-page-key))
+        (should (= sent 2))
+        (should-not scrolled)
+        ;; In ghostel copy mode, Page Up/Down scroll Emacs normally
+        (setq-local ghostel--input-mode 'copy)
+        (let ((last-command-event 'prior))
+          (herdr-core-terminal-send-page-key))
+        (should (eq scrolled 'down))))))
+
+(ert-deftest herdr-core-test-terminal-ctrl-g-and-prompt-window-reuse ()
+  "Verify `C-g' runs `keyboard-quit' in terminal buffers and prompt window is reused."
+  (should (eq (lookup-key herdr-core-terminal-mode-map (kbd "C-g")) #'keyboard-quit))
+  (with-temp-buffer
+    (setq-local herdr-core--buffer-terminal-id "t1")
+    (herdr-core--setup-terminal-buffer-keys)
+    (should (eq (key-binding (kbd "C-g")) #'keyboard-quit)))
+  ;; Re-invoking `herdr-core-prompt-open' when already visible for the same terminal
+  ;; should focus the existing window without splitting or clearing typed text.
+  (let ((buf (get-buffer-create "*herdr-core-prompt*"))
+        (split-called nil))
+    (unwind-protect
+        (progn
+          (with-current-buffer buf
+            (erase-buffer)
+            (insert "<!-- Target: t1 -->\n\nunsent text")
+            (setq-local herdr-core--prompt-target-terminal "t1"))
+          (cl-letf (((symbol-function 'herdr-core--prompt-target-terminal) (lambda (&rest _) "t1"))
+                    ((symbol-function 'herdr-core--extract-terminal-input) (lambda (_) nil))
+                    ((symbol-function 'get-buffer-window)
+                     (lambda (b &rest _) (when (eq b buf) (selected-window))))
+                    ((symbol-function 'split-window)
+                     (lambda (&rest _) (setq split-called t) nil)))
+            (herdr-core-prompt-open)
+            (should-not split-called)
+            (with-current-buffer buf
+              (should (string-match-p "unsent text" (buffer-string))))))
+      (when (buffer-live-p buf)
+        (kill-buffer buf)))))
+
+(ert-deftest herdr-core-test-read-git-head-and-nonblocking-detail-merge ()
+  "Verify pure-Elisp `.git/HEAD' parsing (repo & worktree) and non-blocking detail cache."
+  (let* ((tmp (make-temp-file "hc-git-head-" t))
+         (repo-dir (expand-file-name "repo" tmp))
+         (wt-git-dir (expand-file-name "repo/.git/worktrees/pr-42" tmp))
+         (wt-dir (expand-file-name "wt" tmp)))
+    (unwind-protect
+        (progn
+          (make-directory (expand-file-name ".git" repo-dir) t)
+          (make-directory (expand-file-name "sub" repo-dir) t)
+          (with-temp-file (expand-file-name ".git/HEAD" repo-dir)
+            (insert "ref: refs/heads/feat/fast-sidebar\n"))
+          (should (equal (herdr-core--read-git-head (expand-file-name "sub" repo-dir))
+                         "feat/fast-sidebar"))
+          ;; Worktree `.git' file with gitdir pointer
+          (make-directory wt-git-dir t)
+          (make-directory wt-dir t)
+          (with-temp-file (expand-file-name ".git" wt-dir)
+            (insert (format "gitdir: %s\n" wt-git-dir)))
+          (with-temp-file (expand-file-name "HEAD" wt-git-dir)
+            (insert "ref: refs/heads/pr/42\n"))
+          (should (equal (herdr-core--read-git-head wt-dir) "pr/42"))
+          ;; Detached HEAD returns nil
+          (with-temp-file (expand-file-name "HEAD" wt-git-dir)
+            (insert "0123456789abcdef0123456789abcdef01234567\n"))
+          (should (null (herdr-core--read-git-head wt-dir))))
+      (delete-directory tmp t)))
+  ;; Detail merge overlays live `hc ls' status over cached `hc get' labels without sync CLI
+  (let ((herdr-core--terminal-details-cache (make-hash-table :test #'equal))
+        (async-fetched nil)
+        (sync-called nil))
+    (puthash "t1"
+             (cons (float-time)
+                   '((address . "t1")
+                     (pid . 1234)
+                     (status . "idle")
+                     (labels . ((project . "factotum") (role . "dev")))))
+             herdr-core--terminal-details-cache)
+    (cl-letf (((symbol-function 'herdr-core-terminal-get)
+               (lambda (_) (setq sync-called t) nil))
+              ((symbol-function 'herdr-core--fetch-terminal-detail-async)
+               (lambda (addr) (push addr async-fetched))))
+      (let ((merged (herdr-core--merge-terminal-detail
+                     '((address . "t1") (status . "working") (state . "live")))))
+        (should-not sync-called)
+        (should-not async-fetched)
+        (should (equal (cdr (assoc 'status merged)) "working"))
+        (should (equal (herdr-core--terminal-label merged 'project) "factotum")))
+      ;; Uncached terminal triggers async fetch and returns immediately without blocking
+      (let ((uncached (herdr-core--merge-terminal-detail
+                       '((address . "t9") (status . "idle") (state . "live")))))
+        (should-not sync-called)
+        (should (equal async-fetched '("t9")))
+        (should (equal (cdr (assoc 'address uncached)) "t9"))))))
 
 (provide 'herdr-core-test)
 ;;; herdr-core-test.el ends here

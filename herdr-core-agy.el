@@ -189,40 +189,94 @@ Return a plist `(:summary STR :updated-at STR :mtime FLOAT)'."
 
 ;; --- Session Resolution & Title Lookup ---
 
+(declare-function herdr-core--schedule-sidebar-rerender "herdr-core")
+
+(defvar herdr-core-agy--last-conv-cache nil
+  "Cached `(MTIME . ALIST)' for `cache/last_conversations.json'.")
+
 (defun herdr-core-agy--load-last-conversations ()
   "Load `cache/last_conversations.json' mapping directory -> session UUID."
   (let ((cache-file (expand-file-name "cache/last_conversations.json" herdr-core-agy-base-dir)))
     (when (file-readable-p cache-file)
-      (with-temp-buffer
-        (insert-file-contents cache-file)
-        (herdr-core--parse-json (buffer-string))))))
+      (let ((mtime (file-attribute-modification-time (file-attributes cache-file))))
+        (if (and herdr-core-agy--last-conv-cache
+                 (equal mtime (car herdr-core-agy--last-conv-cache)))
+            (cdr herdr-core-agy--last-conv-cache)
+          (let ((parsed (with-temp-buffer
+                          (insert-file-contents cache-file)
+                          (herdr-core--parse-json (buffer-string)))))
+            (setq herdr-core-agy--last-conv-cache (cons mtime parsed))
+            parsed))))))
 
 (defvar herdr-core-agy--pid-session-cache (make-hash-table :test #'eql)
-  "Cache mapping OS PID -> `(TIMESTAMP . SESSION-UUID)' for 5 seconds.")
+  "Cache mapping OS PID -> `(TIMESTAMP . SESSION-UUID)'.")
+
+(defvar herdr-core-agy--pid-session-inflight (make-hash-table :test #'eql)
+  "Set of OS PIDs currently being inspected asynchronously via `lsof'.")
 
 (defvar herdr-core-agy--pid-bg-cache (make-hash-table :test #'eql)
-  "Cache mapping OS PID -> `(TIMESTAMP . ACTIVE-P)' for 5 seconds.")
+  "Cache mapping OS PID -> `(TIMESTAMP . ACTIVE-P)'.")
+
+(defvar herdr-core-agy--pid-bg-inflight (make-hash-table :test #'eql)
+  "Set of OS PIDs currently being inspected asynchronously via `pgrep'/`ps'.")
+
+(defvar herdr-core-agy--sqlite-info-cache (make-hash-table :test #'equal)
+  "Cache mapping session UUID -> `(TIMESTAMP . INFO-PLIST)' for 5 seconds.")
+
+(defvar herdr-core-agy--artifact-sidebar-cache (make-hash-table :test #'equal)
+  "Cache mapping session UUID -> `(TIMESTAMP COUNT . SUMMARY)' for 5 seconds.")
+
+(defun herdr-core-agy--refresh-pid-session-async (pid)
+  "Asynchronously resolve active `agy' conversation UUID for PID via `lsof'."
+  (when (and (integerp pid) (> pid 0)
+             (not (gethash pid herdr-core-agy--pid-session-inflight))
+             (executable-find "lsof"))
+    (puthash pid t herdr-core-agy--pid-session-inflight)
+    (let ((out-buf (generate-new-buffer " *hc-agy-lsof*")))
+      (condition-case nil
+          (make-process
+           :name (format "hc-agy-lsof-%d" pid)
+           :buffer out-buf
+           :command (list "lsof" "-nP" "-Fn" "-p" (number-to-string pid))
+           :noquery t
+           :sentinel
+           (lambda (proc _event)
+             (when (memq (process-status proc) '(exit signal))
+               (remhash pid herdr-core-agy--pid-session-inflight)
+               (let ((uuid nil)
+                     (prev (cdr (gethash pid herdr-core-agy--pid-session-cache))))
+                 (when (and (eq (process-status proc) 'exit)
+                            (zerop (process-exit-status proc))
+                            (buffer-live-p out-buf))
+                   (with-current-buffer out-buf
+                     (goto-char (point-min))
+                     (when (re-search-forward
+                            (concat "/conversations/" herdr-core-agy--uuid-regexp "\\.db$")
+                            nil t)
+                       (setq uuid (match-string 1)))))
+                 (when (buffer-live-p out-buf)
+                   (kill-buffer out-buf))
+                 (puthash pid (cons (float-time) uuid) herdr-core-agy--pid-session-cache)
+                 (when (and (not (equal prev uuid))
+                            (fboundp 'herdr-core--schedule-sidebar-rerender))
+                   (herdr-core--schedule-sidebar-rerender))))))
+        (error
+         (remhash pid herdr-core-agy--pid-session-inflight)
+         (when (buffer-live-p out-buf)
+           (kill-buffer out-buf)))))))
 
 (defun herdr-core-agy--resolve-session-from-pid (term)
-  "Resolve active `agy' conversation UUID via `lsof' for TERM."
+  "Return cached `agy' session UUID for TERM, refreshing async if stale."
   (let* ((fg (cdr (assoc 'foreground term)))
          (pid (or (and (listp fg) (cdr (assoc 'pid fg)))
                   (cdr (assoc 'pid term)))))
-    (when (and (integerp pid) (> pid 0) (executable-find "lsof"))
-      (let ((cached (gethash pid herdr-core-agy--pid-session-cache))
-            (now (float-time)))
-        (if (and cached (< (- now (car cached)) 5.0))
-            (cdr cached)
-          (let ((uuid nil))
-            (dolist (line (ignore-errors
-                            (process-lines "lsof" "-nP" "-Fn" "-p" (number-to-string pid))))
-              (when (and (not uuid)
-                         (string-match
-                          (concat "/conversations/" herdr-core-agy--uuid-regexp "\\.db\\'")
-                          line))
-                (setq uuid (match-string 1 line))))
-            (puthash pid (cons now uuid) herdr-core-agy--pid-session-cache)
-            uuid))))))
+    (when (and (integerp pid) (> pid 0))
+      (let* ((cached (gethash pid herdr-core-agy--pid-session-cache))
+             (now (float-time))
+             (ttl (if (and cached (cdr cached)) 60.0 15.0)))
+        (when (or (null cached) (>= (- now (car cached)) ttl))
+          (herdr-core-agy--refresh-pid-session-async pid))
+        (cdr cached)))))
 
 (defun herdr-core-agy--resolve-terminal-session-id (term)
   "Resolve the Antigravity conversation UUID for `hc' terminal alist TERM."
@@ -252,40 +306,47 @@ Return a plist `(:summary STR :updated-at STR :mtime FLOAT)'."
 
 (defun herdr-core-agy--lookup-sqlite-info (session-id)
   "Query title, preview, and background activity for SESSION-ID in one pass.
-Returns plist `(:title STR :preview STR :bg-active BOOL)' or nil."
-  (let ((db-file (expand-file-name "conversation_summaries.db" herdr-core-agy-base-dir)))
-    (when (and (stringp session-id)
-               (not (string-empty-p session-id))
-               (file-readable-p db-file)
-               (fboundp 'sqlite-available-p)
-               (sqlite-available-p))
-      (let ((db nil))
-        (unwind-protect
-            (progn
-              (setq db (sqlite-open db-file))
-              (let ((rows (sqlite-select
-                           db
-                           "SELECT title, preview, COALESCE(not_fully_idle, 0),
-                                   (SELECT COUNT(*) FROM conversation_summaries
-                                    WHERE parent_conversation_id = ?
-                                      AND killed = 0
-                                      AND (status = 'CASCADE_RUN_STATUS_RUNNING' OR not_fully_idle = 1))
-                            FROM conversation_summaries
-                            WHERE conversation_id = ?
-                            LIMIT 1"
-                           (list session-id session-id))))
-                (when rows
-                  (pcase-let ((`(,title ,preview ,not-idle ,active-children) (car rows)))
-                    (list
-                     :title (and (stringp title)
-                                 (not (string-empty-p (string-trim title)))
-                                 (car (split-string (string-trim title) "\n" t)))
-                     :preview (and (stringp preview)
-                                   (not (string-empty-p (string-trim preview)))
-                                   (car (split-string (string-trim preview) "\n" t)))
-                     :bg-active (or (and (numberp not-idle) (> not-idle 0))
-                                    (and (numberp active-children) (> active-children 0))))))))
-          (when db (ignore-errors (sqlite-close db))))))))
+Returns plist `(:title STR :preview STR :bg-active BOOL)' or nil (cached 5s)."
+  (when (and (stringp session-id) (not (string-empty-p session-id)))
+    (let* ((cached (gethash session-id herdr-core-agy--sqlite-info-cache))
+           (now (float-time)))
+      (if (and cached (< (- now (car cached)) 5.0))
+          (cdr cached)
+        (let ((db-file (expand-file-name "conversation_summaries.db" herdr-core-agy-base-dir))
+              (result nil))
+          (when (and (file-readable-p db-file)
+                     (fboundp 'sqlite-available-p)
+                     (sqlite-available-p))
+            (let ((db nil))
+              (unwind-protect
+                  (ignore-errors
+                    (setq db (sqlite-open db-file))
+                    (let ((rows (sqlite-select
+                                 db
+                                 "SELECT title, preview, COALESCE(not_fully_idle, 0),
+                                         (SELECT COUNT(*) FROM conversation_summaries
+                                          WHERE parent_conversation_id = ?
+                                            AND killed = 0
+                                            AND (status = 'CASCADE_RUN_STATUS_RUNNING' OR not_fully_idle = 1))
+                                  FROM conversation_summaries
+                                  WHERE conversation_id = ?
+                                  LIMIT 1"
+                                 (list session-id session-id))))
+                      (when rows
+                        (pcase-let ((`(,title ,preview ,not-idle ,active-children) (car rows)))
+                          (setq result
+                                (list
+                                 :title (and (stringp title)
+                                             (not (string-empty-p (string-trim title)))
+                                             (car (split-string (string-trim title) "\n" t)))
+                                 :preview (and (stringp preview)
+                                               (not (string-empty-p (string-trim preview)))
+                                               (car (split-string (string-trim preview) "\n" t)))
+                                 :bg-active (or (and (numberp not-idle) (> not-idle 0))
+                                                (and (numberp active-children) (> active-children 0)))))))))
+                (when db (ignore-errors (sqlite-close db))))))
+          (puthash session-id (cons now result) herdr-core-agy--sqlite-info-cache)
+          result)))))
 
 (defun herdr-core-agy--lookup-sqlite-title (session-id)
   "Look up `(EXPLICIT-TITLE . PREVIEW)' for SESSION-ID in SQLite."
@@ -304,33 +365,74 @@ Returns plist `(:title STR :preview STR :bg-active BOOL)' or nil."
   "Return non-nil if SESSION-ID has `not_fully_idle' or active child subagents."
   (plist-get (herdr-core-agy--lookup-sqlite-info session-id) :bg-active))
 
+(defun herdr-core-agy--refresh-pid-bg-async (pid)
+  "Asynchronously check whether PID has non-MCP child OS processes running."
+  (when (and (integerp pid) (> pid 0)
+             (not (gethash pid herdr-core-agy--pid-bg-inflight))
+             (executable-find "pgrep"))
+    (puthash pid t herdr-core-agy--pid-bg-inflight)
+    (let ((out-buf (generate-new-buffer " *hc-agy-pgrep*")))
+      (condition-case nil
+          (make-process
+           :name (format "hc-agy-bg-%d" pid)
+           :buffer out-buf
+           :command (list "sh" "-c"
+                          (format "pids=$(pgrep -P %d 2>/dev/null); [ -n \"$pids\" ] && ps -o command= -p $pids 2>/dev/null"
+                                  pid))
+           :noquery t
+           :sentinel
+           (lambda (proc _event)
+             (when (memq (process-status proc) '(exit signal))
+               (remhash pid herdr-core-agy--pid-bg-inflight)
+               (let ((active nil)
+                     (prev (cdr (gethash pid herdr-core-agy--pid-bg-cache))))
+                 (when (buffer-live-p out-buf)
+                   (let ((cmds (split-string (with-current-buffer out-buf (buffer-string)) "\n" t)))
+                     (setq active
+                           (and (seq-some (lambda (cmd)
+                                            (and (not (string-empty-p (string-trim cmd)))
+                                                 (not (string-match-p "\\bmcp serve\\b" cmd))))
+                                          cmds)
+                                t)))
+                   (kill-buffer out-buf))
+                 (puthash pid (cons (float-time) active) herdr-core-agy--pid-bg-cache)
+                 (when (and (not (eq prev active))
+                            (fboundp 'herdr-core--schedule-sidebar-rerender))
+                   (herdr-core--schedule-sidebar-rerender))))))
+        (error
+         (remhash pid herdr-core-agy--pid-bg-inflight)
+         (when (buffer-live-p out-buf)
+           (kill-buffer out-buf)))))))
+
 (defun herdr-core-agy--pid-bg-active-p (pid)
-  "Return non-nil if PID has non-MCP child OS processes still running."
+  "Return cached non-MCP child-process status for PID and refresh async if stale."
   (when (and (integerp pid) (> pid 0))
-    (let ((cached (gethash pid herdr-core-agy--pid-bg-cache))
-          (now (float-time)))
-      (if (and cached (< (- now (car cached)) 5.0))
-          (cdr cached)
-        (let* ((children (ignore-errors
-                           (process-lines "pgrep" "-P" (number-to-string pid))))
-               (active (and children
-                            (let ((cmds (ignore-errors
-                                          (apply #'process-lines "ps" "-o" "command=" "-p" children))))
-                              (and (seq-some (lambda (cmd)
-                                               (and (not (string-empty-p (string-trim cmd)))
-                                                    (not (string-match-p "\\bmcp serve\\b" cmd))))
-                                             cmds)
-                                   t)))))
-          (puthash pid (cons now active) herdr-core-agy--pid-bg-cache)
-          active)))))
+    (let* ((cached (gethash pid herdr-core-agy--pid-bg-cache))
+           (now (float-time)))
+      (when (or (null cached) (>= (- now (car cached)) 10.0))
+        (herdr-core-agy--refresh-pid-bg-async pid))
+      (cdr cached))))
 
 (defun herdr-core-agy--background-active-p (term session-id &optional sqlite-bg-active)
   "Return non-nil if TERM / SESSION-ID has background agents or tasks running."
   (and herdr-core-agy-show-background-activity
        (not (string= (herdr-core--effective-status term) "working"))
-       (or sqlite-bg-active
-           (and (null sqlite-bg-active) (herdr-core-agy--sqlite-bg-active-p session-id))
+       (or (and (not (eq sqlite-bg-active 'unset)) sqlite-bg-active)
+           (and (eq sqlite-bg-active 'unset) (herdr-core-agy--sqlite-bg-active-p session-id))
            (herdr-core-agy--pid-bg-active-p (cdr (assoc 'pid term))))))
+
+(defun herdr-core-agy--artifact-sidebar-info (session-id)
+  "Return cached `(COUNT . FIRST-SUMMARY)' for SESSION-ID (5s TTL)."
+  (let* ((cached (gethash session-id herdr-core-agy--artifact-sidebar-cache))
+         (now (float-time)))
+    (if (and cached (< (- now (car cached)) 5.0))
+        (cdr cached)
+      (let* ((artifacts (herdr-core-agy-get-artifacts session-id))
+             (count (length artifacts))
+             (summary (and (> count 0) (herdr-core-agy--first-artifact-summary session-id)))
+             (val (cons count summary)))
+        (puthash session-id (cons now val) herdr-core-agy--artifact-sidebar-cache)
+        val))))
 
 (defun herdr-core-agy-get-terminal-title (term)
   "Return formatted conversation title + artifact/bg badges for `hc' TERM."
@@ -340,17 +442,14 @@ Returns plist `(:title STR :preview STR :bg-active BOOL)' or nil."
              (explicit-title (plist-get info :title))
              (preview (plist-get info :preview))
              (sqlite-bg (plist-get info :bg-active))
-             (artifact-summary (herdr-core-agy--first-artifact-summary session-id))
-             (artifacts (herdr-core-agy-get-artifacts session-id))
-             (count (length artifacts))
+             (art-info (herdr-core-agy--artifact-sidebar-info session-id))
+             (count (car art-info))
+             (artifact-summary (cdr art-info))
              (raw-title (or explicit-title artifact-summary preview
                             (herdr-core-agy--short-id session-id)))
              (short (herdr-core-agy--truncate-title raw-title 30))
              (badge (if (> count 0) (format " (📄%d)" count) ""))
-             (bg-badge (if (and herdr-core-agy-show-background-activity
-                                (not (string= (herdr-core--effective-status term) "working"))
-                                (or sqlite-bg
-                                    (herdr-core-agy--pid-bg-active-p (cdr (assoc 'pid term)))))
+             (bg-badge (if (herdr-core-agy--background-active-p term session-id (if info sqlite-bg 'unset))
                            "⏳ "
                          "")))
         (concat bg-badge short badge)))))
