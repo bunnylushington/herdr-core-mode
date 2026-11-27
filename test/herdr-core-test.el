@@ -425,11 +425,14 @@
                 ((symbol-function 'herdr-core--project-root) (lambda () nil)))
         (should (equal (herdr-core-honoria--default-service (append services nil))
                        "brinkley"))))
-    (cl-letf (((symbol-function 'transient-args) (lambda (_prefix) '("--new"))))
-      (should (herdr-core-honoria--force-new-p nil)))
+    (cl-letf (((symbol-function 'transient-args) (lambda (_prefix) '("--new" "--no-push"))))
+      (should (herdr-core-honoria--force-new-p nil))
+      (should (herdr-core-honoria--no-push-p nil)))
     (cl-letf (((symbol-function 'transient-args) (lambda (_prefix) nil)))
       (should-not (herdr-core-honoria--force-new-p nil))
-      (should (herdr-core-honoria--force-new-p t)))))
+      (should (herdr-core-honoria--force-new-p t))
+      (should-not (herdr-core-honoria--no-push-p nil))
+      (should (herdr-core-honoria--no-push-p t)))))
 
 (ert-deftest herdr-core-test-honoria-gating-when-unavailable ()
   "Verify Honoria keybindings and availability are suppressed when `honoria' is absent."
@@ -442,6 +445,8 @@
           (should-not (lookup-key herdr-core-mode-map (kbd "C-c H P")))
           (should-not (lookup-key herdr-core-mode-map (kbd "C-c H W")))
           (should-not (lookup-key herdr-core-mode-map (kbd "C-c H F")))
+          (should-not (lookup-key herdr-core-mode-map (kbd "C-c H L")))
+          (should-not (lookup-key herdr-core-mode-map (kbd "C-c H S")))
           (should-error (herdr-core-honoria--ensure-executable) :type 'user-error))
       (setq herdr-core-mode-map orig-map)))
   ;; When explicitly pointing at a real executable (e.g. /bin/sh), integration activates
@@ -453,8 +458,25 @@
           (herdr-core-honoria-setup)
           (should (eq (lookup-key herdr-core-mode-map (kbd "C-c H P")) #'herdr-core-plan-issue))
           (should (eq (lookup-key herdr-core-mode-map (kbd "C-c H W")) #'herdr-core-review-pr))
-          (should (eq (lookup-key herdr-core-mode-map (kbd "C-c H F")) #'herdr-core-remedy-pr)))
+          (should (eq (lookup-key herdr-core-mode-map (kbd "C-c H F")) #'herdr-core-remedy-pr))
+          (should (eq (lookup-key herdr-core-mode-map (kbd "C-c H L")) #'herdr-core-polish-pr))
+          (should (eq (lookup-key herdr-core-mode-map (kbd "C-c H S")) #'herdr-core-polish-pr-stack)))
       (setq herdr-core-mode-map orig-map))))
+
+(ert-deftest herdr-core-test-honoria-polish-dispatch-args ()
+  "Verify `herdr-core-polish-pr' and `herdr-core-polish-pr-stack' forward `--no-push'."
+  (let ((dispatched nil))
+    (cl-letf (((symbol-function 'herdr-core-honoria--ensure-executable) (lambda () "/bin/sh"))
+              ((symbol-function 'herdr-core-honoria--select-service) (lambda () "factotum"))
+              ((symbol-function 'herdr-core-honoria--select-pr) (lambda (_svc _p) 601))
+              ((symbol-function 'transient-args) (lambda (_prefix) nil))
+              ((symbol-function 'herdr-core-honoria--dispatch)
+               (lambda (subcmd args label)
+                 (push (list subcmd args label) dispatched))))
+      (herdr-core-polish-pr nil)
+      (herdr-core-polish-pr-stack t)
+      (should (equal (nth 1 dispatched) '("polish" ("factotum" "601") "factotum #601")))
+      (should (equal (nth 0 dispatched) '("polish-stack" ("factotum" "601" "--no-push") "factotum #601"))))))
 
 (ert-deftest herdr-core-test-terminal-split-passthrough-and-page-keys ()
   "Verify `C-x 2'/`C-x 3' pass through to Emacs and `<prior>'/`<next>' forward to ghostel."

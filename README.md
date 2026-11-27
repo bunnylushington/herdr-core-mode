@@ -19,7 +19,7 @@ Native Emacs client and workspace manager for [`herdr-core`](https://herdr.dev/c
 - **Terminal**: [`ghostel`](https://github.com/dakra/ghostel)
 - **Optional**:
   - `agy` (Antigravity CLI) for `herdr-core-agy`
-  - `honoria` (`honoria herdr`) + `gh` for `herdr-core-honoria` (`herdr-core-plan-issue`, `herdr-core-review-pr`, `herdr-core-remedy-pr`); automatically hidden when `honoria` is not installed
+  - `honoria` (`honoria herdr`) + `gh` for `herdr-core-honoria` (`herdr-core-plan-issue`, `herdr-core-review-pr`, `herdr-core-remedy-pr`, `herdr-core-polish-pr`, `herdr-core-polish-pr-stack`); automatically hidden when `honoria` is not installed
   - `posframe` for `herdr-core-status-posframe`
   - `markdown-mode` for `*herdr-core-prompt*`
   - `consult` + `rg` for `herdr-core-agy-search-artifacts`

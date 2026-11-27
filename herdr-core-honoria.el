@@ -63,7 +63,9 @@ When nil, inherits `HONORIA_REPO_DIR' from the environment (or
 (defvar herdr-core-honoria-keybindings
   '(("C-c H P" . herdr-core-plan-issue)
     ("C-c H W" . herdr-core-review-pr)
-    ("C-c H F" . herdr-core-remedy-pr))
+    ("C-c H F" . herdr-core-remedy-pr)
+    ("C-c H L" . herdr-core-polish-pr)
+    ("C-c H S" . herdr-core-polish-pr-stack))
   "Keybindings registered into `herdr-core-mode-map' when `honoria' is available.")
 
 (defvar herdr-core-honoria--transient-registered nil
@@ -272,6 +274,12 @@ LABEL is an optional human-readable target description for status messages."
       (and (fboundp 'transient-args)
            (member "--new" (transient-args 'herdr-core-transient)))))
 
+(defun herdr-core-honoria--no-push-p (no-push-p)
+  "Return non-nil if NO-PUSH-P or transient `--no-push' option is active."
+  (or no-push-p
+      (and (fboundp 'transient-args)
+           (member "--no-push" (transient-args 'herdr-core-transient)))))
+
 ;;;###autoload
 (defun herdr-core-plan-issue (&optional new-session-p)
   "Select a GitHub issue and dispatch a planning session in a `honoria' worktree.
@@ -308,6 +316,30 @@ With prefix argument NEW-SESSION-P, always spawn a new `hc' terminal."
      "remedy-pr" service pr-num
      (herdr-core-honoria--force-new-p new-session-p))))
 
+;;;###autoload
+(defun herdr-core-polish-pr (&optional no-push-p)
+  "Select a GitHub PR and launch an automated `honoria herdr polish' loop in `hc'.
+With prefix argument NO-PUSH-P (or transient `--no-push'), commit verified
+fixes locally without pushing or updating GitHub PR comments."
+  (interactive "P")
+  (herdr-core-honoria--ensure-executable)
+  (let* ((service (herdr-core-honoria--select-service))
+         (pr-num (herdr-core-honoria--select-pr service "Polish PR"))
+         (extra (when (herdr-core-honoria--no-push-p no-push-p) '("--no-push"))))
+    (herdr-core-honoria--dispatch-numbered "polish" service pr-num nil extra)))
+
+;;;###autoload
+(defun herdr-core-polish-pr-stack (&optional no-push-p)
+  "Select any PR in a stack and launch `honoria herdr polish-stack' in `hc'.
+With prefix argument NO-PUSH-P (or transient `--no-push'), commit verified
+fixes locally without pushing or updating GitHub PR comments."
+  (interactive "P")
+  (herdr-core-honoria--ensure-executable)
+  (let* ((service (herdr-core-honoria--select-service))
+         (pr-num (herdr-core-honoria--select-pr service "Polish PR stack"))
+         (extra (when (herdr-core-honoria--no-push-p no-push-p) '("--no-push"))))
+    (herdr-core-honoria--dispatch-numbered "polish-stack" service pr-num nil extra)))
+
 (defun herdr-core-honoria-teardown ()
   "Remove Honoria workflow keybindings from `herdr-core-mode-map'."
   (dolist (binding herdr-core-honoria-keybindings)
@@ -325,9 +357,12 @@ When `honoria' is not available, ensures no Honoria keybindings are exposed."
         ["Honoria Workflows"
          :if herdr-core-honoria-available-p
          ("-n" "Force new hc terminal" "--new")
+         ("-d" "Polish without push"   "--no-push")
          ("P"  "Plan GitHub Issue"     herdr-core-plan-issue)
          ("W"  "Review GitHub PR"      herdr-core-review-pr)
-         ("F"  "Remedy PR Notes"       herdr-core-remedy-pr)])
+         ("F"  "Remedy PR Notes"       herdr-core-remedy-pr)
+         ("L"  "Polish PR Loop"        herdr-core-polish-pr)
+         ("S"  "Polish PR Stack"       herdr-core-polish-pr-stack)])
       (setq herdr-core-honoria--transient-registered t))))
 
 (herdr-core-honoria-setup)
