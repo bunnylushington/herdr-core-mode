@@ -91,7 +91,8 @@ For local development against a clone, add `:local-repo "~/projects/herdr-core-m
   - `C-c H F` — `herdr-core-remedy-pr` (fetch unresolved PR notes and remediate)
   - `C-c H L` — `herdr-core-polish-pr` (automated fresh-context PR polish loop in a resident `hc` terminal; `C-u` or transient `-d` for `--no-push`)
   - `C-c H S` — `herdr-core-polish-pr-stack` (bottom-up cascading PR stack polish loop)
-  - `C-c H O` — `herdr-core-polish-open-report` (open active polish terminal's `report.md` or pick from recent runs in read-only live-updating `markdown-mode` + `compilation-minor-mode` with clickable `file:line` links)
+  - `C-c H D` — `herdr-core-deps-stack` (stack open Dependabot PRs locally, verify tail with auto-bisect, approve all, and merge bottom-up; `C-u` / `-m` for `--no-merge`, `-M` for `--include-major`)
+  - `C-c H O` — `herdr-core-polish-open-report` (open active polish/deps terminal's `report.md` or pick from recent runs in read-only live-updating `markdown-mode` + `compilation-minor-mode` with clickable `file:line` links)
 - **Inside `*hc:...*` terminal buffers**:
   - `C-g` — standard Emacs `keyboard-quit` (use `C-q C-g` to send literal `Ctrl+G` to the terminal)
   - `C-c C-p` — `herdr-core-prompt-open`

@@ -80,6 +80,7 @@ When nil, inherits `HONORIA_REPO_DIR' from the environment (or
     ("C-c H F" . herdr-core-remedy-pr)
     ("C-c H L" . herdr-core-polish-pr)
     ("C-c H S" . herdr-core-polish-pr-stack)
+    ("C-c H D" . herdr-core-deps-stack)
     ("C-c H O" . herdr-core-polish-open-report))
   "Keybindings registered into `herdr-core-mode-map' when `honoria' is available.")
 
@@ -295,6 +296,17 @@ LABEL is an optional human-readable target description for status messages."
       (and (fboundp 'transient-args)
            (member "--no-push" (transient-args 'herdr-core-transient)))))
 
+(defun herdr-core-honoria--deps-extra-args (no-merge-p)
+  "Return CLI flags for `honoria herdr deps-stack' from NO-MERGE-P and transient."
+  (let* ((targs (when (fboundp 'transient-args)
+                  (transient-args 'herdr-core-transient)))
+         (args nil))
+    (when (or no-merge-p (member "--no-merge" targs))
+      (push "--no-merge" args))
+    (when (member "--include-major" targs)
+      (push "--include-major" args))
+    (nreverse args)))
+
 ;;;###autoload
 (defun herdr-core-plan-issue (&optional new-session-p)
   "Select a GitHub issue and dispatch a planning session in a `honoria' worktree.
@@ -354,6 +366,20 @@ fixes locally without pushing or updating GitHub PR comments."
          (pr-num (herdr-core-honoria--select-pr service "Polish PR stack"))
          (extra (when (herdr-core-honoria--no-push-p no-push-p) '("--no-push"))))
     (herdr-core-honoria--dispatch-numbered "polish-stack" service pr-num nil extra)))
+
+;;;###autoload
+(defun herdr-core-deps-stack (&optional no-merge-p)
+  "Select a Honoria service and run `honoria herdr deps-stack' in `hc'.
+Stacks eligible open Dependabot PRs locally (excluding major bumps unless
+`--include-major' is enabled in transient), verifies the tail with auto-bisect,
+approves passing PRs, and merges bottom-to-top.
+With prefix argument NO-MERGE-P (or transient `--no-merge'), skips merging."
+  (interactive "P")
+  (herdr-core-honoria--ensure-executable)
+  (let* ((service (herdr-core-honoria--select-service))
+         (extra (herdr-core-honoria--deps-extra-args no-merge-p)))
+    (herdr-core-honoria--dispatch
+     "deps-stack" (cons service extra) (format "%s deps-stack" service))))
 
 (defvar herdr-core-polish-report-mode-map
   (let ((map (make-sparse-keymap)))
@@ -469,14 +495,17 @@ When `honoria' is not available, ensures no Honoria keybindings are exposed."
       (transient-append-suffix 'herdr-core-transient '(0 3)
         ["Honoria Workflows"
          :if herdr-core-honoria-available-p
-         ("-n" "Force new hc terminal" "--new")
-         ("-d" "Polish without push"   "--no-push")
-         ("P"  "Plan GitHub Issue"     herdr-core-plan-issue)
-         ("W"  "Review GitHub PR"      herdr-core-review-pr)
-         ("F"  "Remedy PR Notes"       herdr-core-remedy-pr)
-         ("L"  "Polish PR Loop"        herdr-core-polish-pr)
-         ("S"  "Polish PR Stack"       herdr-core-polish-pr-stack)
-         ("O"  "Open Polish Report"    herdr-core-polish-open-report)])
+         ("-n" "Force new hc terminal"     "--new")
+         ("-d" "Polish without push"       "--no-push")
+         ("-m" "Deps without merge"        "--no-merge")
+         ("-M" "Deps include major bumps"  "--include-major")
+         ("P"  "Plan GitHub Issue"         herdr-core-plan-issue)
+         ("W"  "Review GitHub PR"          herdr-core-review-pr)
+         ("F"  "Remedy PR Notes"           herdr-core-remedy-pr)
+         ("L"  "Polish PR Loop"            herdr-core-polish-pr)
+         ("S"  "Polish PR Stack"           herdr-core-polish-pr-stack)
+         ("D"  "Dependabot Stack"          herdr-core-deps-stack)
+         ("O"  "Open Polish/Deps Report"   herdr-core-polish-open-report)])
       (setq herdr-core-honoria--transient-registered t))))
 
 (herdr-core-honoria-setup)

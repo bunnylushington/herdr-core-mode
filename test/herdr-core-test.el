@@ -448,6 +448,7 @@
           (should-not (lookup-key herdr-core-mode-map (kbd "C-c H F")))
           (should-not (lookup-key herdr-core-mode-map (kbd "C-c H L")))
           (should-not (lookup-key herdr-core-mode-map (kbd "C-c H S")))
+          (should-not (lookup-key herdr-core-mode-map (kbd "C-c H D")))
           (should-not (lookup-key herdr-core-mode-map (kbd "C-c H O")))
           (should-not (lookup-key herdr-core-sidebar-mode-map (kbd "O")))
           (should-error (herdr-core-honoria--ensure-executable) :type 'user-error))
@@ -466,10 +467,26 @@
           (should (eq (lookup-key herdr-core-mode-map (kbd "C-c H F")) #'herdr-core-remedy-pr))
           (should (eq (lookup-key herdr-core-mode-map (kbd "C-c H L")) #'herdr-core-polish-pr))
           (should (eq (lookup-key herdr-core-mode-map (kbd "C-c H S")) #'herdr-core-polish-pr-stack))
+          (should (eq (lookup-key herdr-core-mode-map (kbd "C-c H D")) #'herdr-core-deps-stack))
           (should (eq (lookup-key herdr-core-mode-map (kbd "C-c H O")) #'herdr-core-polish-open-report))
           (should (eq (lookup-key herdr-core-sidebar-mode-map (kbd "O")) #'herdr-core-polish-open-report)))
       (setq herdr-core-mode-map orig-map
             herdr-core-sidebar-mode-map orig-sidebar-map))))
+
+(ert-deftest herdr-core-test-honoria-deps-stack-dispatch-args ()
+  "Verify `herdr-core-deps-stack' forwards `--no-merge' and `--include-major'."
+  (let ((dispatched nil))
+    (cl-letf (((symbol-function 'herdr-core-honoria--ensure-executable) (lambda () "/bin/sh"))
+              ((symbol-function 'herdr-core-honoria--select-service) (lambda () "aeris"))
+              ((symbol-function 'herdr-core-honoria--dispatch)
+               (lambda (subcmd args label)
+                 (push (list subcmd args label) dispatched))))
+      (cl-letf (((symbol-function 'transient-args) (lambda (_prefix) nil)))
+        (herdr-core-deps-stack nil))
+      (cl-letf (((symbol-function 'transient-args) (lambda (_prefix) '("--include-major"))))
+        (herdr-core-deps-stack t))
+      (should (equal (nth 1 dispatched) '("deps-stack" ("aeris") "aeris deps-stack")))
+      (should (equal (nth 0 dispatched) '("deps-stack" ("aeris" "--no-merge" "--include-major") "aeris deps-stack"))))))
 
 (ert-deftest herdr-core-test-honoria-polish-report-viewer ()
   "Verify polish report discovery, worktree parsing, and viewer buffer modes."
