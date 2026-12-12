@@ -62,7 +62,7 @@
           (should (equal (get-text-property (point) 'herdr-core-address) "t1")))))))
 
 (ert-deftest herdr-core-test-session-resurrection-args ()
-  "Verify herdr-core--build-resurrect-args constructs `hc run ... agy --resume <uuid>'."
+  "Verify resurrection shell spawn args and resume command builder."
   (let* ((entry '((address . "t2")
                   (name . "tb-dev")
                   (project . "tollbooth")
@@ -70,16 +70,20 @@
                   (cwd . "/Users/bunnylushington/workspace/tollbooth")
                   (app . "agy")
                   (session_id . "5eb54ad3-909d-4c92-a6e3-e51360db574a")))
-         (args (herdr-core--build-resurrect-args entry)))
+         (args (herdr-core--build-resurrect-args entry))
+         (args-no-name (herdr-core--build-resurrect-args entry t)))
     (should (equal args
-                   '("run" "--bg" "--keep" "--json"
+                   '("run" "--bg" "--keep" "--no-parent" "--json"
                      "--cwd" "/Users/bunnylushington/workspace/tollbooth"
                      "--label" "project=tollbooth"
                      "--label" "app=agy"
                      "--name" "tb-dev"
                      "--label" "role=developer"
-                     "--label" "agy_session=5eb54ad3-909d-4c92-a6e3-e51360db574a"
-                     "agy" "--resume" "5eb54ad3-909d-4c92-a6e3-e51360db574a")))))
+                     "--label" "agy_session=5eb54ad3-909d-4c92-a6e3-e51360db574a")))
+    (should-not (member "--name" args-no-name))
+    (should (equal (herdr-core--resurrect-command
+                    "agy" "5eb54ad3-909d-4c92-a6e3-e51360db574a")
+                   "agy --resume 5eb54ad3-909d-4c92-a6e3-e51360db574a"))))
 
 (ert-deftest herdr-core-test-events-filter-and-tab-bar ()
   "Verify streaming JSON lines from `hc events --json' update the tab-bar indicator."
@@ -313,10 +317,11 @@
     (should (null (get-buffer "*herdr-core-prompt*")))))
 
 (ert-deftest herdr-core-test-resurrect-counts-restored ()
-  "Verify `herdr-core-resurrect' skips live sessions and counts restored ones."
+  "Verify `herdr-core-resurrect' resumes `--keep' shells in place, spawns missing, and skips polish/active."
   (let* ((tmp-dir (make-temp-file "hc-resurrect-test-" t))
          (herdr-core-sessions-file (expand-file-name "sessions.json" tmp-dir))
-         (run-calls nil))
+         (run-calls nil)
+         (send-calls nil))
     (unwind-protect
         (progn
           (with-temp-file herdr-core-sessions-file
@@ -328,30 +333,85 @@
                                      (app . "agy")
                                      (session_id . "11111111-1111-1111-1111-111111111111"))
                                     ((address . "t2")
+                                     (name . "kept-shell")
                                      (project . "projB")
                                      (cwd . "/tmp")
                                      (app . "agy")
-                                     (session_id . "22222222-2222-2222-2222-222222222222"))])))))
-          (cl-letf (((symbol-function 'herdr-core-terminal-list)
-                     (lambda (&optional _)
-                       '(((address . "t1")
-                          (state . "live")
-                          (labels . ((agy_session . "11111111-1111-1111-1111-111111111111")))))))
-                    ((symbol-function 'herdr-core-terminal-get)
-                     (lambda (_addr)
-                       '((address . "t1")
-                         (labels . ((agy_session . "11111111-1111-1111-1111-111111111111"))))))
-                    ((symbol-function 'herdr-core--run-cli)
-                     (lambda (args)
-                       (push args run-calls)
-                       (when (member "--json" args)
-                         '((address . "t3")))))
-                    ((symbol-function 'herdr-core-sidebar-refresh) #'ignore))
-            (herdr-core-resurrect)
-            (should (= (length run-calls) 1))
-            (should (member "--json" (car run-calls)))
-            (should (member "22222222-2222-2222-2222-222222222222" (car run-calls)))))
-      (delete-directory tmp-dir t))))
+                                     (session_id . "22222222-2222-2222-2222-222222222222"))
+                                    ((address . "t3")
+                                     (name . "missing-session")
+                                     (project . "projC")
+                                     (cwd . "/tmp")
+                                     (app . "agy")
+                                     (session_id . "33333333-3333-3333-3333-333333333333"))
+                                    ((address . "t4")
+                                     (name . "polish-pr-621")
+                                     (project . "factotum")
+                                     (role . "polish: PR #621")
+                                     (cwd . "/tmp")
+                                     (app . "honoria-polish")
+                                     (session_id . "44444444-4444-4444-4444-444444444444"))])))))
+          (let ((details
+                 '(("t1" . ((address . "t1") (state . "live") (pid . 100)
+                            (foreground . ((name . "agy") (pid . 200)))
+                            (labels . ((app . "agy")
+                                       (agy_session . "11111111-1111-1111-1111-111111111111")))))
+                   ("t2" . ((address . "t2") (name . "kept-shell") (state . "live") (pid . 101)
+                            (foreground . ((name . "zsh") (pid . 101)))
+                            (labels . ((app . "agy")
+                                       (agy_session . "22222222-2222-2222-2222-222222222222")))))
+                   ("t4" . ((address . "t4") (name . "polish-pr-621") (state . "live") (pid . 104)
+                            (foreground . ((name . "zsh") (pid . 104)))
+                            (labels . ((app . "honoria-polish")
+                                       (role . "polish: PR #621")
+                                       (agy_session . "44444444-4444-4444-4444-444444444444"))))))))
+            (cl-letf (((symbol-function 'herdr-core-terminal-list)
+                       (lambda (&optional _) (mapcar #'cdr details)))
+                      ((symbol-function 'herdr-core-terminal-get)
+                       (lambda (addr) (cdr (assoc addr details))))
+                      ((symbol-function 'herdr-core--get-backend) (lambda () nil))
+                      ((symbol-function 'herdr-core--run-cli)
+                       (lambda (args)
+                         (push args run-calls)
+                         (when (member "--json" args)
+                           '((address . "t9")))))
+                      ((symbol-function 'herdr-core--resurrect-in-shell)
+                       (lambda (addr cmd)
+                         (push (cons addr cmd) send-calls)
+                         t))
+                      ((symbol-function 'herdr-core-sidebar-refresh) #'ignore))
+              (herdr-core-resurrect)
+              ;; Only t3 needed spawning; t2 resumed in place; t1 (active) & t4 (polish) skipped
+              (should (= (length run-calls) 1))
+              (should (member "agy_session=33333333-3333-3333-3333-333333333333"
+                              (car run-calls)))
+              (should (equal (nreverse send-calls)
+                             '(("t2" . "agy --resume 22222222-2222-2222-2222-222222222222")
+                               ("t9" . "agy --resume 33333333-3333-3333-3333-333333333333")))))))
+      (delete-directory tmp-dir t)))
+  ;; Persistence skips inactive shells and polish loops, preferring live `sid-fn' over stale labels
+  (let* ((fake-backend (make-herdr-core-backend
+                        :name 'agy
+                        :agent-name "agy"
+                        :get-session-id (lambda (term)
+                                          (when (equal (cdr (assoc 'address term)) "t1")
+                                            "fresh-uuid-1111"))))
+         (terms '(((address . "t1") (state . "live") (pid . 100)
+                   (foreground . ((name . "agy") (pid . 200)))
+                   (labels . ((project . "factotum") (app . "agy") (agy_session . "stale-uuid"))))
+                  ((address . "t2") (state . "live") (pid . 101)
+                   (foreground . ((name . "zsh") (pid . 101)))
+                   (labels . ((project . "factotum") (app . "agy") (agy_session . "idle-uuid"))))
+                  ((address . "t3") (state . "live") (pid . 102)
+                   (foreground . ((name . "honoria") (pid . 102)))
+                   (labels . ((project . "factotum") (app . "honoria-polish")
+                              (role . "polish: PR #621") (agy_session . "polish-uuid")))))))
+    (cl-letf (((symbol-function 'herdr-core--get-backend) (lambda () fake-backend))
+              ((symbol-function 'make-process) (lambda (&rest _) nil)))
+      (let ((entries (herdr-core--collect-resurrectable-sessions terms)))
+        (should (= (length entries) 1))
+        (should (equal (cdr (assoc 'address (car entries))) "t1"))
+        (should (equal (cdr (assoc 'session_id (car entries))) "fresh-uuid-1111"))))))
 
 (ert-deftest herdr-core-test-send-to-terminal-requires-buffer-without-execute ()
   "Verify `herdr-core--send-to-terminal' refuses to execute when `execute-p' is nil."

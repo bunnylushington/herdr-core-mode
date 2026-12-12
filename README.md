@@ -74,6 +74,7 @@ For local development against a clone, add `:local-repo "~/projects/herdr-core-m
 | `herdr-core-auto-align-on-tab-select` | `nil` | Auto-align project terminal on `tab-bar` switch |
 | `herdr-core-prompt-draft-file` | `~/.emacs.d/herdr-core-prompt-draft.md` | Base path for per-terminal prompt drafts |
 | `herdr-core-sessions-file` | `~/.config/herdr-core/emacs-sessions.json` | Session persistence path for `herdr-core-resurrect` |
+| `herdr-core-resurrect-excluded-apps` | `'("honoria-polish" "honoria-deps")` | `app` labels excluded from persistence and resurrection |
 | `herdr-core-honoria-polish-dir` | `~/.cache/honoria/herdr/polish` | Directory scanned by `herdr-core-polish-open-report` for saved `report.md` files |
 
 ## Default Keybindings

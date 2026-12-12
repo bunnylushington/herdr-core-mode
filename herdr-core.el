@@ -175,6 +175,12 @@ When nil, only clamped to half the frame width."
   :type 'file
   :group 'herdr-core)
 
+(defcustom herdr-core-resurrect-excluded-apps
+  '("honoria-polish" "honoria-deps")
+  "Terminal `app' labels excluded from session persistence and resurrection."
+  :type '(repeat string)
+  :group 'herdr-core)
+
 (defvar herdr-core-backends nil
   "Alist of registered backends for `herdr-core-mode'.")
 
@@ -443,6 +449,43 @@ Unless INCLUDE-FINISHED is non-nil, only returns live terminals."
          (puthash addr (cons (float-time) full) herdr-core--terminal-details-cache)
          (herdr-core--schedule-sidebar-rerender))))))
 
+(defconst herdr-core--shell-names
+  '("zsh" "bash" "fish" "sh" "dash" "ksh" "tcsh" "csh" "nu" "pwsh")
+  "Shell executable basenames considered inactive when idle at a prompt.")
+
+(defun herdr-core--normalize-proc-name (name)
+  "Normalize process NAME by stripping directory path and leading `-'."
+  (when (and (stringp name) (not (string-empty-p name)))
+    (let ((base (file-name-nondirectory name)))
+      (if (string-prefix-p "-" base)
+          (substring base 1)
+        base))))
+
+(defun herdr-core--terminal-inactive-p (term)
+  "Return non-nil if TERM is inactive (finished, or shell with no child process).
+Uses `foreground' process info from `hc get' when available, falling back to
+the `agent' field from `hc ls'."
+  (let* ((state (cdr (assoc 'state term)))
+         (fg (cdr (assoc 'foreground term)))
+         (root-pid (cdr (assoc 'pid term))))
+    (cond
+     ((string= state "finished") t)
+     ((and fg (listp fg))
+      (let* ((fg-argv (cdr (assoc 'argv fg)))
+             (fg-argv0 (cond ((vectorp fg-argv)
+                              (and (> (length fg-argv) 0) (aref fg-argv 0)))
+                             ((listp fg-argv) (car fg-argv))))
+             (fg-name (herdr-core--normalize-proc-name
+                       (or (cdr (assoc 'name fg)) fg-argv0)))
+             (fg-pid (cdr (assoc 'pid fg))))
+        (and fg-name
+             (member fg-name herdr-core--shell-names)
+             (or (null root-pid) (null fg-pid) (equal fg-pid root-pid))
+             t)))
+     (t
+      (let ((agent (herdr-core--normalize-proc-name (cdr (assoc 'agent term)))))
+        (and agent (member agent herdr-core--shell-names) t))))))
+
 (defun herdr-core--merge-terminal-detail (term)
   "Enrich `hc ls' record TERM with cached `hc get' details without blocking.
 If cached details are missing or stale, schedules an asynchronous fetch and
@@ -456,7 +499,14 @@ returns the best data currently available."
      (t
       (let* ((entry (gethash addr herdr-core--terminal-details-cache))
              (now (float-time))
+             (fresh-agent (herdr-core--normalize-proc-name (cdr (assoc 'agent term))))
+             (fg-stale (and entry
+                            (cdr (assoc 'foreground (cdr entry)))
+                            fresh-agent
+                            (not (eq (and (member fresh-agent herdr-core--shell-names) t)
+                                     (and (herdr-core--terminal-inactive-p (cdr entry)) t)))))
              (stale (or (null entry)
+                        fg-stale
                         (>= (- now (car entry)) herdr-core--detail-cache-ttl))))
         (when stale
           (herdr-core--fetch-terminal-detail-async addr))
@@ -467,6 +517,8 @@ returns the best data currently available."
             (dolist (k '(status state turn cwd name agent))
               (when-let* ((pair (assoc k term)))
                 (setf (alist-get k merged) (cdr pair))))
+            (when fg-stale
+              (setq merged (assq-delete-all 'foreground merged)))
             merged)))))))
 
 (defun herdr-core--terminal-label (term key)
@@ -510,43 +562,6 @@ returns the best data currently available."
       (or (not (member agent '("zsh" "bash" "fish" "sh" "nu" "")))
           (not (null app-label))))))
 
-(defconst herdr-core--shell-names
-  '("zsh" "bash" "fish" "sh" "dash" "ksh" "tcsh" "csh" "nu" "pwsh")
-  "Shell executable basenames considered inactive when idle at a prompt.")
-
-(defun herdr-core--normalize-proc-name (name)
-  "Normalize process NAME by stripping directory path and leading `-'."
-  (when (and (stringp name) (not (string-empty-p name)))
-    (let ((base (file-name-nondirectory name)))
-      (if (string-prefix-p "-" base)
-          (substring base 1)
-        base))))
-
-(defun herdr-core--terminal-inactive-p (term)
-  "Return non-nil if TERM is inactive (finished, or shell with no child process).
-Uses `foreground' process info from `hc get' when available, falling back to
-the `agent' field from `hc ls'."
-  (let* ((state (cdr (assoc 'state term)))
-         (fg (cdr (assoc 'foreground term)))
-         (root-pid (cdr (assoc 'pid term))))
-    (cond
-     ((string= state "finished") t)
-     ((and fg (listp fg))
-      (let* ((fg-argv (cdr (assoc 'argv fg)))
-             (fg-argv0 (cond ((vectorp fg-argv)
-                              (and (> (length fg-argv) 0) (aref fg-argv 0)))
-                             ((listp fg-argv) (car fg-argv))))
-             (fg-name (herdr-core--normalize-proc-name
-                       (or (cdr (assoc 'name fg)) fg-argv0)))
-             (fg-pid (cdr (assoc 'pid fg))))
-        (and fg-name
-             (member fg-name herdr-core--shell-names)
-             (or (null root-pid) (null fg-pid) (equal fg-pid root-pid))
-             t)))
-     (t
-      (let ((agent (herdr-core--normalize-proc-name (cdr (assoc 'agent term)))))
-        (and agent (member agent herdr-core--shell-names) t))))))
-
 (defun herdr-core--sidebar-inactive-count ()
   "Return the number of inactive sessions currently cached."
   (let ((count 0))
@@ -583,50 +598,97 @@ Handles both `hc ls --json' (where `status' is a string) and
 
 ;; --- Session Persistence & Reboot Resurrection ---
 
+(defun herdr-core--resurrect-excluded-p (item)
+  "Return non-nil if terminal or session ITEM is excluded from resurrection.
+Excludes automated polish/deps loops configured via
+`herdr-core-resurrect-excluded-apps' or matching polish/deps role or name."
+  (let ((app (or (herdr-core--terminal-label item 'app)
+                 (cdr (assoc 'app item))))
+        (role (or (herdr-core--terminal-label item 'role)
+                  (cdr (assoc 'role item))))
+        (name (cdr (assoc 'name item))))
+    (or (and (stringp app)
+             (member app herdr-core-resurrect-excluded-apps))
+        (and (stringp role)
+             (or (string-prefix-p "polish:" role)
+                 (string-prefix-p "deps:" role)))
+        (and (stringp name)
+             (string-prefix-p "polish-" name)))))
+
+(defun herdr-core--resurrect-command (app session-id)
+  "Return the shell command string to resume APP with SESSION-ID."
+  (let ((cmd (if (or (null app)
+                     (string-empty-p app)
+                     (member app '("agy" "antigravity"))
+                     (member (herdr-core--normalize-proc-name app)
+                             herdr-core--shell-names))
+                 "agy"
+               app)))
+    (if (and (string= cmd "agy")
+             (stringp session-id)
+             (not (string-empty-p session-id)))
+        (format "agy --resume %s" (shell-quote-argument session-id))
+      cmd)))
+
+(defun herdr-core--resurrect-in-shell (addr cmd)
+  "Send resume command CMD to bare shell terminal ADDR via `hc send'.
+Returns non-nil when `hc send' exits cleanly."
+  (= 0 (call-process herdr-core-executable nil nil nil "send" addr cmd)))
+
 (defun herdr-core--collect-resurrectable-sessions (&optional terminals)
-  "Collect a list of session plists for live agent TERMINALS."
+  "Collect a list of session alists for live, active agent TERMINALS.
+Skips inactive bare shells and excluded apps (such as polish loops) so
+post-reboot bare shells never overwrite saved pre-reboot sessions."
   (let ((terms (or terminals (herdr-core-terminal-list)))
         (backend (herdr-core--get-backend))
         (entries nil))
     (dolist (term terms)
       (when (string= (or (cdr (assoc 'state term)) "live") "live")
         (let* ((addr (cdr (assoc 'address term)))
-               (full (herdr-core--merge-terminal-detail term))
-               (project (herdr-core--terminal-project full))
-               (cwd (herdr-core--terminal-cwd full))
-               (name (cdr (assoc 'name full)))
-               (role (herdr-core--terminal-label full 'role))
-               (app (or (herdr-core--terminal-label full 'app)
-                        (cdr (assoc 'agent full))
-                        (and backend (herdr-core-backend-agent-name backend))
-                        "agy"))
-               (sid-fn (and backend (herdr-core-backend-get-session-id backend)))
-               (session-id (or (herdr-core--terminal-label full 'agy_session)
-                               (and sid-fn (ignore-errors (funcall sid-fn full))))))
-          (when (and session-id (stringp addr) (not (string-empty-p session-id)))
-            ;; Cache the discovered session-id as a label on the hc terminal asynchronously
-            (unless (equal (herdr-core--terminal-label full 'agy_session) session-id)
-              (when-let* ((cached (gethash addr herdr-core--terminal-details-cache)))
-                (let* ((rec (copy-alist (cdr cached)))
-                       (labels (copy-alist (cdr (assoc 'labels rec)))))
-                  (setf (alist-get 'agy_session labels) session-id)
-                  (setf (alist-get 'labels rec) labels)
-                  (puthash addr (cons (car cached) rec) herdr-core--terminal-details-cache)))
-              (ignore-errors
-                (make-process
-                 :name (format "hc-label-%s" addr)
-                 :buffer nil
-                 :command (list herdr-core-executable "label" addr
-                                (format "agy_session=%s" session-id))
-                 :noquery t)))
-            (push `((address . ,addr)
-                    (name . ,name)
-                    (project . ,project)
-                    (role . ,role)
-                    (cwd . ,cwd)
-                    (app . ,app)
-                    (session_id . ,session-id))
-                  entries)))))
+               (full (herdr-core--merge-terminal-detail term)))
+          (unless (or (herdr-core--terminal-inactive-p full)
+                      (herdr-core--resurrect-excluded-p full))
+            (let* ((project (herdr-core--terminal-project full))
+                   (cwd (herdr-core--terminal-cwd full))
+                   (name (cdr (assoc 'name full)))
+                   (role (herdr-core--terminal-label full 'role))
+                   (raw-app (or (herdr-core--terminal-label full 'app)
+                                (cdr (assoc 'agent full))
+                                (and backend (herdr-core-backend-agent-name backend))
+                                "agy"))
+                   (app (if (or (string= raw-app "antigravity")
+                                (member (herdr-core--normalize-proc-name raw-app)
+                                        herdr-core--shell-names))
+                            "agy"
+                          raw-app))
+                   (sid-fn (and backend (herdr-core-backend-get-session-id backend)))
+                   ;; Prefer live backend session discovery (`lsof') over cached label.
+                   (session-id (or (and sid-fn (ignore-errors (funcall sid-fn full)))
+                                   (herdr-core--terminal-label full 'agy_session))))
+              (when (and session-id (stringp addr) (not (string-empty-p session-id)))
+                ;; Keep `agy_session' label synced on the hc terminal asynchronously.
+                (unless (equal (herdr-core--terminal-label full 'agy_session) session-id)
+                  (when-let* ((cached (gethash addr herdr-core--terminal-details-cache)))
+                    (let* ((rec (copy-alist (cdr cached)))
+                           (labels (copy-alist (cdr (assoc 'labels rec)))))
+                      (setf (alist-get 'agy_session labels) session-id)
+                      (setf (alist-get 'labels rec) labels)
+                      (puthash addr (cons (car cached) rec) herdr-core--terminal-details-cache)))
+                  (ignore-errors
+                    (make-process
+                     :name (format "hc-label-%s" addr)
+                     :buffer nil
+                     :command (list herdr-core-executable "label" addr
+                                    (format "agy_session=%s" session-id))
+                     :noquery t)))
+                (push `((address . ,addr)
+                        (name . ,name)
+                        (project . ,project)
+                        (role . ,role)
+                        (cwd . ,cwd)
+                        (app . ,app)
+                        (session_id . ,session-id))
+                      entries)))))))
     (nreverse entries)))
 
 (defun herdr-core--persist-sessions (&optional terminals)
@@ -642,15 +704,18 @@ Handles both `hc ls --json' (where `status' is a string) and
                                      (sessions . ,(vconcat entries)))))))
           (setq herdr-core--last-persisted-sessions entries))))))
 
-(defun herdr-core--build-resurrect-args (entry)
-  "Build `hc run' CLI argument list to resurrect session ENTRY."
+(defun herdr-core--build-resurrect-args (entry &optional omit-name)
+  "Build `hc run' CLI argument list to spawn a `--keep' shell for ENTRY.
+When OMIT-NAME is non-nil, omit `--name' to avoid colliding with an
+existing live terminal."
   (let* ((project (or (cdr (assoc 'project entry)) "default"))
          (cwd (or (cdr (assoc 'cwd entry)) (getenv "HOME")))
-         (name (cdr (assoc 'name entry)))
+         (name (unless omit-name (cdr (assoc 'name entry))))
          (role (cdr (assoc 'role entry)))
-         (app (or (cdr (assoc 'app entry)) "agy"))
+         (raw-app (or (cdr (assoc 'app entry)) "agy"))
+         (app (if (string= raw-app "antigravity") "agy" raw-app))
          (session-id (cdr (assoc 'session_id entry)))
-         (args (list "run" "--bg" "--keep" "--json"
+         (args (list "run" "--bg" "--keep" "--no-parent" "--json"
                      "--cwd" (expand-file-name cwd)
                      "--label" (format "project=%s" project)
                      "--label" (format "app=%s" app))))
@@ -660,38 +725,130 @@ Handles both `hc ls --json' (where `status' is a string) and
       (setq args (append args (list "--label" (format "role=%s" role)))))
     (when (and session-id (not (string-empty-p session-id)))
       (setq args (append args (list "--label" (format "agy_session=%s" session-id)))))
-    (if (and (member app '("agy" "antigravity")) session-id (not (string-empty-p session-id)))
-        (append args (list "agy" "--resume" session-id))
-      (append args (list (if (string= app "antigravity") "agy" app))))))
+    args))
+
+(defun herdr-core--find-matching-inactive-shell (entry inactive-shells)
+  "Find a matching `(ADDR . TERM)' cell in INACTIVE-SHELLS for saved ENTRY.
+Matches by `agy_session' label first, then by `name' and normalized `cwd'."
+  (let* ((sid (cdr (assoc 'session_id entry)))
+         (name (cdr (assoc 'name entry)))
+         (cwd (and (cdr (assoc 'cwd entry))
+                   (directory-file-name (expand-file-name (cdr (assoc 'cwd entry)))))))
+    (or (and sid
+             (seq-find (lambda (cell)
+                         (equal (herdr-core--terminal-label (cdr cell) 'agy_session) sid))
+                       inactive-shells))
+        (and name (not (string-empty-p name)) cwd
+             (seq-find (lambda (cell)
+                         (let* ((term (cdr cell))
+                                (t-name (cdr (assoc 'name term)))
+                                (t-cwd (herdr-core--terminal-cwd term))
+                                (t-norm (and t-cwd
+                                             (directory-file-name (expand-file-name t-cwd)))))
+                           (and (equal t-name name)
+                                (equal t-norm cwd))))
+                       inactive-shells)))))
 
 ;;;###autoload
-(defun herdr-core-resurrect ()
-  "Resurrect saved `herdr-core' agent terminals from `herdr-core-sessions-file'."
-  (interactive)
-  (if (not (and herdr-core-sessions-file (file-readable-p herdr-core-sessions-file)))
-      (user-error "No saved herdr-core session file found at %s" herdr-core-sessions-file)
-    (let* ((data (with-temp-buffer
+(defun herdr-core-resurrect (&optional include-all-labeled)
+  "Resurrect saved `herdr-core' agent sessions after a reboot.
+Sessions already running in an active terminal are skipped.  When `hc --keep'
+has already recovered a terminal as a bare shell, resumes the agent in place
+via `hc send' so existing windows, labels, and shell aliases are preserved.
+Otherwise spawns a new `--keep' shell and resumes inside it.
+Polish/deps loop windows are skipped.
+With prefix arg INCLUDE-ALL-LABELED (or when `herdr-core-sessions-file' is
+missing), also resumes any other live inactive shell carrying an
+`agy_session' label."
+  (interactive "P")
+  (let* ((has-file (and herdr-core-sessions-file
+                        (file-readable-p herdr-core-sessions-file)))
+         (data (when has-file
+                 (with-temp-buffer
                    (insert-file-contents herdr-core-sessions-file)
-                   (herdr-core--parse-json (buffer-string))))
-           (sessions (cdr (assoc 'sessions data)))
-           (live-terms (herdr-core-terminal-list))
-           (live-sids (delq nil
-                            (mapcar (lambda (t-item)
-                                      (let ((full (or (herdr-core-terminal-get
-                                                       (cdr (assoc 'address t-item)))
-                                                      t-item)))
-                                        (herdr-core--terminal-label full 'agy_session)))
-                                    live-terms)))
-           (restored 0))
-      (dolist (entry sessions)
-        (let ((sid (cdr (assoc 'session_id entry))))
-          (unless (and sid (member sid live-sids))
-            (let ((args (herdr-core--build-resurrect-args entry)))
-              (when (herdr-core--run-cli args)
-                (setq restored (1+ restored)))))))
-      (herdr-core-terminal-list)
-      (herdr-core-sidebar-refresh)
-      (message "Herdr Core: Resurrected %d session(s)." restored))))
+                   (herdr-core--parse-json (buffer-string)))))
+         (sessions (cdr (assoc 'sessions data)))
+         (backend (herdr-core--get-backend))
+         (sid-fn (and backend (herdr-core-backend-get-session-id backend)))
+         (live-terms (herdr-core-terminal-list))
+         (active-sids nil)
+         (inactive-shells nil)
+         (used-names nil)
+         (resumed-sids nil)
+         (in-place 0)
+         (spawned 0))
+    (dolist (t-item live-terms)
+      (let* ((addr (cdr (assoc 'address t-item)))
+             (full (or (and addr (herdr-core-terminal-get addr)) t-item))
+             (t-name (cdr (assoc 'name full))))
+        (when (and (stringp t-name) (not (string-empty-p t-name)))
+          (push t-name used-names))
+        (if (herdr-core--terminal-inactive-p full)
+            (when (and addr
+                       (string= (or (cdr (assoc 'state full)) "live") "live")
+                       (not (herdr-core--resurrect-excluded-p full)))
+              (push (cons addr full) inactive-shells))
+          (let ((sid (or (and sid-fn (ignore-errors (funcall sid-fn full)))
+                         (herdr-core--terminal-label full 'agy_session))))
+            (when sid
+              (push sid active-sids))))))
+    (setq inactive-shells (nreverse inactive-shells))
+    (when (and (not has-file)
+               (not (seq-some (lambda (cell)
+                                (herdr-core--terminal-label (cdr cell) 'agy_session))
+                              inactive-shells)))
+      (user-error "No saved herdr-core session file found at %s" herdr-core-sessions-file))
+    ;; Pass 1: Resurrect saved sessions (in place if `--keep' shell exists, else spawn).
+    (dolist (entry sessions)
+      (unless (herdr-core--resurrect-excluded-p entry)
+        (let* ((sid (cdr (assoc 'session_id entry)))
+               (app (or (cdr (assoc 'app entry)) "agy"))
+               (name (cdr (assoc 'name entry))))
+          (unless (and sid (or (member sid active-sids)
+                               (member sid resumed-sids)))
+            (let ((match (herdr-core--find-matching-inactive-shell entry inactive-shells))
+                  (cmd (herdr-core--resurrect-command app sid)))
+              (if match
+                  (let ((addr (car match))
+                        (shell-full (cdr match)))
+                    (setq inactive-shells (delq match inactive-shells))
+                    (when (and sid (not (equal (herdr-core--terminal-label shell-full 'agy_session) sid)))
+                      (ignore-errors
+                        (call-process herdr-core-executable nil nil nil
+                                      "label" addr (format "agy_session=%s" sid))))
+                    (when (herdr-core--resurrect-in-shell addr cmd)
+                      (setq in-place (1+ in-place))
+                      (when sid (push sid resumed-sids))))
+                (let* ((omit-name (and name (member name used-names)))
+                       (args (herdr-core--build-resurrect-args entry omit-name))
+                       (res (herdr-core--run-cli args))
+                       (new-addr (or (cdr (assoc 'address res))
+                                     (cdr (assoc 'address (cdr (assoc 'terminal res)))))))
+                  (when new-addr
+                    (when (and name (not omit-name))
+                      (push name used-names))
+                    (when (herdr-core--resurrect-in-shell new-addr cmd)
+                      (setq spawned (1+ spawned))
+                      (when sid (push sid resumed-sids)))))))))))
+    ;; Pass 2: Fallback (or prefix arg) — resume any remaining labeled bare shells.
+    (when (or include-all-labeled (null sessions))
+      (dolist (cell inactive-shells)
+        (let* ((addr (car cell))
+               (shell-full (cdr cell))
+               (sid (herdr-core--terminal-label shell-full 'agy_session))
+               (app (or (herdr-core--terminal-label shell-full 'app) "agy")))
+          (when (and sid
+                     (not (member sid active-sids))
+                     (not (member sid resumed-sids)))
+            (when (herdr-core--resurrect-in-shell
+                   addr (herdr-core--resurrect-command app sid))
+              (setq in-place (1+ in-place))
+              (push sid resumed-sids))))))
+    (herdr-core-terminal-list)
+    (herdr-core-sidebar-refresh)
+    (let ((total (+ in-place spawned)))
+      (message "Herdr Core: Resurrected %d session(s) (%d in place, %d spawned)."
+               total in-place spawned))))
 
 ;; --- Active Terminal Dispatcher & Send Pipeline ---
 
