@@ -492,7 +492,7 @@ When `honoria' is not available, ensures no Honoria keybindings are exposed."
     (when (boundp 'herdr-core-sidebar-mode-map)
       (define-key herdr-core-sidebar-mode-map (kbd "O") #'herdr-core-polish-open-report))
     (unless herdr-core-honoria--transient-registered
-      (transient-append-suffix 'herdr-core-transient '(0 3)
+      (transient-append-suffix 'herdr-core-transient '(0 2)
         ["Honoria Workflows"
          :if herdr-core-honoria-available-p
          ("-n" "Force new hc terminal"     "--new")

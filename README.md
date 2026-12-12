@@ -8,7 +8,6 @@ Native Emacs client and workspace manager for [`herdr-core`](https://herdr.dev/c
 - **Project & Agent Sidebar (`*herdr-core-sidebar*`)**: Side window grouped by project with live status icons, focus indicator, background-activity badge (`⏳`), and session titles.
 - **Real-time event stream**: Persistent `hc events --json` process with debounced UI updates and automatic reconnect, plus an optional tab-bar indicator (`herdr-core-tab-bar-indicator-mode`).
 - **Multi-line Prompt Buffer (`*herdr-core-prompt*`)**: `markdown-mode` composer with per-terminal auto-saved drafts, prompt history (`M-p`/`M-n`), and automatic extraction/clearing of in-progress TUI input.
-- **Review & Handoff**: Git-scoped code review dispatch (`herdr-core-review-changes`) and terminal-to-terminal context handoff (`herdr-core-handoff-to-terminal`).
 - **Session Resurrection**: Automatic persistence (`~/.config/herdr-core/emacs-sessions.json`) and one-command restore via `herdr-core-resurrect`.
 - **Pluggable Antigravity (`agy`) Backend (`herdr-core-agy.el`)**: Resolves `agy` conversation UUIDs, displays titles/artifact counts, provides `*herdr-core-artifacts*` (`tabulated-list-mode`) and a workspace/global `GEMINI.md` / `AGENTS.md` rule browser.
 - **Optional Honoria Workflows (`herdr-core-honoria.el`)**: Automatically enabled when `honoria` is installed (completely hidden otherwise). Adds GitHub issue planning, PR review, PR remediation, automated fresh-context PR / PR-stack polish loops (`honoria herdr polish` / `polish-stack`), and a live-updating native Emacs report viewer (`herdr-core-polish-report-mode` with clickable `file:line` jumps into the PR worktree).
@@ -85,7 +84,6 @@ For local development against a clone, add `:local-repo "~/projects/herdr-core-m
   - `C-c H c` — `herdr-core-create-space`
   - `C-c H r` — `herdr-core-rename-focused-agent`
   - `C-c H q` / `C-c H ?` — `herdr-core-quick-prompt` / `herdr-core-query-at-point`
-  - `C-c H w` / `C-c H >` — `herdr-core-review-changes` / `herdr-core-handoff-to-terminal`
   - `C-c H s` / `C-c H p` — `herdr-core-send-region` / `herdr-core-paste`
   - `C-c H R` — `herdr-core-resurrect`
   - `H-M-c` — `herdr-core-toggle-sidebar-focus`

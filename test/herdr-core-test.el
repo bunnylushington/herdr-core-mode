@@ -208,19 +208,12 @@
                 (should (string-match-p "Design doc" content))))))
       (delete-directory tmp-dir t))))
 
-(ert-deftest herdr-core-test-review-naming-and-target-selection ()
-  "Verify reviewer auto-naming, prompt building, and smart target defaulting."
-  (should (equal (herdr-core--review-terminal-name "factotum" '((name . "dev")) "feat/gql-fix")
-                 '("review: feat/gql-fix" . "rev-feat-gql-fix")))
-  (should (equal (herdr-core--review-terminal-name "factotum" '((name . "workflow")) "main")
-                 '("review: workflow" . "rev-workflow")))
-  (let ((p (herdr-core--build-review-prompt 'uncommitted "/tmp/proj" "Check auth")))
-    (should (string-match-p "git diff" p))
-    (should (string-match-p "Check auth" p)))
+(ert-deftest herdr-core-test-select-terminal-target ()
+  "Verify smart terminal target defaulting in `herdr-core--select-terminal-target'."
   (let ((terms '(((address . "t1") (name . "dev") (state . "live") (status . "idle")
                   (labels . ((project . "proj"))))
-                 ((address . "t2") (name . "rev-feat") (state . "live") (status . "done")
-                  (labels . ((project . "proj") (role . "review: feat"))))))
+                 ((address . "t2") (name . "worker") (state . "live") (status . "done")
+                  (labels . ((project . "proj") (role . "feat"))))))
         (captured-default nil))
     (cl-letf (((symbol-function 'herdr-core-terminal-list) (lambda (&optional _) terms))
               ((symbol-function 'herdr-core-terminal-get)
@@ -229,14 +222,14 @@
                (lambda (_prompt coll _pred _req _init _hist def)
                  (setq captured-default def)
                  (car coll))))
-      ;; When previous reviewer t2 is live, it becomes default
-      (should (equal (herdr-core--select-terminal-target "Review target" "t1" "[New Reviewer]" "t2")
+      ;; When default target t2 is live, it becomes default
+      (should (equal (herdr-core--select-terminal-target "Target" "t1" "[New Terminal]" "t2")
                      "t2"))
-      (should (string-match-p "review: feat (t2)" captured-default))
-      ;; When previous reviewer t99 is NOT live, [New Reviewer] becomes default
-      (should (eq (herdr-core--select-terminal-target "Review target" "t1" "[New Reviewer]" "t99")
+      (should (string-match-p "feat (t2)" captured-default))
+      ;; When default target t99 is NOT live, [New Terminal] becomes default
+      (should (eq (herdr-core--select-terminal-target "Target" "t1" "[New Terminal]" "t99")
                   'new))
-      (should (equal captured-default "[New Reviewer]")))))
+      (should (equal captured-default "[New Terminal]")))))
 
 (ert-deftest herdr-core-test-extract-terminal-input ()
   "Verify extraction of typed prompt text from `hc read' output."

@@ -2326,9 +2326,6 @@ Uses LABEL, CWD, and optional AGENT-NAME."
               (message "Sent query to hc terminal %s: %s" tid formatted)
             (error "Failed to send query to hc terminal %s" tid)))))))
 
-(defvar herdr-core--review-target-alist nil
-  "Alist mapping source terminal IDs to their last-used reviewer terminal ID.")
-
 (defvar herdr-core--git-branch-cache (make-hash-table :test #'equal)
   "Cache mapping directory path -> `(TIMESTAMP . BRANCH)' for 5 seconds.")
 
@@ -2369,19 +2366,6 @@ Handles standard repos and Git worktrees (`.git' file with `gitdir:')."
           (puthash norm (cons now branch) herdr-core--git-branch-cache)
           branch)))))
 
-(defun herdr-core--review-terminal-name (proj-name source-term branch)
-  "Return `(ROLE . NAME)' for a newly spawned reviewer terminal."
-  (let* ((src-label (and source-term
-                         (or (herdr-core--terminal-label source-term 'role)
-                             (cdr (assoc 'name source-term)))))
-         (topic (cond
-                 ((and branch (not (member branch '("main" "master")))) branch)
-                 ((and src-label (not (string-empty-p src-label))) src-label)
-                 (t proj-name)))
-         (role (format "review: %s" topic))
-         (name (herdr-core--sanitize-name (format "rev-%s" topic))))
-    (cons role name)))
-
 (defun herdr-core--select-terminal-target (prompt &optional exclude-id include-new-label default-id)
   "Prompt user with PROMPT to pick a live `hc' terminal.
 Excludes EXCLUDE-ID if non-nil.  When INCLUDE-NEW-LABEL is non-nil, includes it
@@ -2421,25 +2405,6 @@ terminal, it is used as the default; otherwise INCLUDE-NEW-LABEL is default."
                      nil t nil nil default-label)))
       (cdr (assoc selected all-choices)))))
 
-(defun herdr-core--build-review-prompt (scope cwd &optional custom-notes)
-  "Build a git-scoped code review prompt for SCOPE in CWD.
-Includes optional CUSTOM-NOTES when non-empty."
-  (let* ((scope-desc
-          (pcase scope
-            ('uncommitted
-             (format "Please review all uncommitted changes (`git status` and `git diff` / staged changes) in `%s`." cwd))
-            ('branch
-             (format "Please review all commits and changes on the current branch compared to `main` (or `master`) in `%s` (e.g. `git diff main...HEAD`)." cwd))
-            ('head
-             (format "Please review the most recent commit (`git show HEAD`) in `%s`." cwd))
-            (_
-             (format "Please inspect the workspace `%s` and conduct a thorough code review." cwd))))
-         (notes (if (and (stringp custom-notes) (not (string-empty-p (string-trim custom-notes))))
-                    (format "\n\nAdditional focus/notes:\n> %s" (string-trim custom-notes))
-                  "")))
-    (format "%s\n\nFocus on correctness, edge cases, security, and maintainability. Report concrete findings with file paths and line numbers.%s"
-            scope-desc notes)))
-
 (defun herdr-core--send-when-ready (terminal-id text)
   "Wait asynchronously for TERMINAL-ID to become ready, then send TEXT."
   (make-process
@@ -2470,95 +2435,6 @@ LABEL is an optional short description for user messages."
             (herdr-core-sidebar-refresh)
             (message "Sent %s to %s." desc tid))
         (error "Failed to send %s to %s" desc tid)))))
-
-;;;###autoload
-(defun herdr-core-review-changes ()
-  "Send a git-scoped code review request to a `hc' terminal.
-If the current terminal previously triggered a review and that reviewer
-terminal is still live, it is offered as the default; otherwise
-`[New Reviewer]' is default."
-  (interactive)
-  (let* ((source-tid (herdr-core--get-active-terminal-id))
-         (source-term (and source-tid (or (herdr-core-terminal-get source-tid)
-                                          `((address . ,source-tid)))))
-         (cwd (or (and source-term (herdr-core--terminal-cwd source-term))
-                  (herdr-core--project-root)
-                  default-directory))
-         (proj-name (or (and source-term (herdr-core--terminal-project source-term))
-                        (herdr-core--project-name cwd)
-                        "project"))
-         (prev-rev (and source-tid (cdr (assoc source-tid herdr-core--review-target-alist))))
-         (target (herdr-core--select-terminal-target
-                  "Review target" source-tid "[New Reviewer]" prev-rev))
-         (scope-choice (completing-read
-                        "Review scope: "
-                        '("Uncommitted changes (git diff)"
-                          "Branch diff (vs main)"
-                          "Last commit (HEAD)"
-                          "General workspace review")
-                        nil t nil nil "Uncommitted changes (git diff)"))
-         (scope (cond
-                 ((string-prefix-p "Uncommitted" scope-choice) 'uncommitted)
-                 ((string-prefix-p "Branch" scope-choice) 'branch)
-                 ((string-prefix-p "Last commit" scope-choice) 'head)
-                 (t 'custom)))
-         (notes (read-string "Optional review notes: "))
-         (rev-id (if (eq target 'new)
-                     (pcase-let* ((branch (herdr-core--git-branch cwd))
-                                  (`(,role . ,name) (herdr-core--review-terminal-name
-                                                     proj-name source-term branch))
-                                  (addr (herdr-core--spawn-agent-terminal
-                                         proj-name cwd role name t)))
-                       (unless addr
-                         (error "Failed to spawn reviewer terminal"))
-                       addr)
-                   target))
-         (prompt (herdr-core--build-review-prompt scope cwd notes)))
-    (when source-tid
-      (setf (alist-get source-tid herdr-core--review-target-alist nil nil #'string=) rev-id))
-    (herdr-core--dispatch-to-terminal rev-id (eq target 'new) prompt
-                                      (format "%s review request" scope))))
-
-(defun herdr-core--extract-terminal-response (terminal-id)
-  "Extract the latest response from TERMINAL-ID."
-  (let* ((backend (herdr-core--get-backend))
-         (extract-fn (and backend (herdr-core-backend-extract-output backend)))
-         (extracted (and extract-fn (funcall extract-fn terminal-id nil 100))))
-    (if (and extracted (not (string-empty-p (string-trim extracted))))
-        (string-trim extracted)
-      (with-temp-buffer
-        (when (zerop (call-process herdr-core-executable nil t nil
-                                   "read" "--lines" "100" terminal-id))
-          (let* ((raw (buffer-string))
-                 (prune-fn (and backend (herdr-core-backend-import-output backend))))
-            (string-trim (if prune-fn (funcall prune-fn raw) raw))))))))
-
-;;;###autoload
-(defun herdr-core-handoff-to-terminal ()
-  "Send region or active terminal's latest response to another `hc' terminal."
-  (interactive)
-  (let* ((from-region-p (use-region-p))
-         (source-tid (unless from-region-p (herdr-core--get-active-terminal-id)))
-         (context (cond
-                   (from-region-p
-                    (buffer-substring-no-properties (region-beginning) (region-end)))
-                   (source-tid
-                    (herdr-core--extract-terminal-response source-tid))
-                   (t nil))))
-    (when (or (null context) (string-empty-p (string-trim context)))
-      (user-error "No active region or terminal response to hand off"))
-    (let* ((preview (truncate-string-to-width
-                     (replace-regexp-in-string "[ \t\n\r]+" " " (string-trim context))
-                     50 nil nil "…"))
-           (target (herdr-core--select-terminal-target
-                    (format "Handoff (\"%s\") to" preview) source-tid))
-           (notes (read-string "Optional instruction for target terminal: "))
-           (prompt (if (string-empty-p (string-trim notes))
-                       context
-                     (format "%s\n\n---\n\n%s" (string-trim notes) context))))
-      (if (herdr-core--send-to-terminal target prompt t)
-          (message "Sent handoff to %s." target)
-        (error "Failed to send handoff to %s" target)))))
 
 ;; --- Real-Time Push Event Stream (`hc events --json`) & Tab-Bar Indicator ---
 
@@ -2744,8 +2620,6 @@ terminal is still live, it is offered as the default; otherwise
     (define-key map (kbd "C-c H v") #'herdr-core-status-posframe)
     (define-key map (kbd "C-c H f") #'herdr-core-focus-agent)
     (define-key map (kbd "C-c H r") #'herdr-core-rename-focused-agent)
-    (define-key map (kbd "C-c H w") #'herdr-core-review-changes)
-    (define-key map (kbd "C-c H >") #'herdr-core-handoff-to-terminal)
     (define-key map (kbd "C-c H b") #'herdr-core-select-space)
     (define-key map (kbd "C-c H c") #'herdr-core-create-space)
     (define-key map (kbd "C-c H R") #'herdr-core-resurrect)
@@ -2783,9 +2657,6 @@ terminal is still live, it is offered as the default; otherwise
    ["Direct Prompting"
     ("q"   "Quick Minibuffer Prompt" herdr-core-quick-prompt)
     ("x"   "Query Code at Point"     herdr-core-query-at-point)]
-   ["Review & Handoff"
-    ("w"   "Review Git Changes"   herdr-core-review-changes)
-    (">"   "Handoff to Terminal"  herdr-core-handoff-to-terminal)]
    ["Text & Pipeline"
     ("r"   "Send Region"          herdr-core-send-region)
     ("y"   "Paste Clipboard"      herdr-core-paste)
