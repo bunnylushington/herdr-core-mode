@@ -69,6 +69,11 @@
   "Face for actively working terminal titles in `*herdr-core-sidebar*'."
   :group 'herdr-core)
 
+(defface herdr-core-sidebar-inactive-terminal-face
+  '((t :inherit shadow))
+  "Face for inactive shell terminal titles in `*herdr-core-sidebar*'."
+  :group 'herdr-core)
+
 (defcustom herdr-core-executable
   (or (executable-find "hc")
       (let ((local-hc (expand-file-name "~/.local/bin/hc")))
@@ -129,6 +134,18 @@ The frame is named \"Herdr Core Command Center\"."
 (defcustom herdr-core-sidebar-min-width 24
   "Minimum width in columns of the `*herdr-core-sidebar*' side window."
   :type 'integer
+  :group 'herdr-core)
+
+(defcustom herdr-core-sidebar-fit-on-focus t
+  "If non-nil, resize `*herdr-core-sidebar*' to fit its longest line on focus."
+  :type 'boolean
+  :group 'herdr-core)
+
+(defcustom herdr-core-sidebar-max-width 80
+  "Maximum width in columns when auto-fitting `*herdr-core-sidebar*'.
+When nil, only clamped to half the frame width."
+  :type '(choice (const :tag "No fixed limit" nil)
+                 integer)
   :group 'herdr-core)
 
 (defcustom herdr-core-sidebar-auto-focus-on-nav t
@@ -493,6 +510,52 @@ returns the best data currently available."
       (or (not (member agent '("zsh" "bash" "fish" "sh" "nu" "")))
           (not (null app-label))))))
 
+(defconst herdr-core--shell-names
+  '("zsh" "bash" "fish" "sh" "dash" "ksh" "tcsh" "csh" "nu" "pwsh")
+  "Shell executable basenames considered inactive when idle at a prompt.")
+
+(defun herdr-core--normalize-proc-name (name)
+  "Normalize process NAME by stripping directory path and leading `-'."
+  (when (and (stringp name) (not (string-empty-p name)))
+    (let ((base (file-name-nondirectory name)))
+      (if (string-prefix-p "-" base)
+          (substring base 1)
+        base))))
+
+(defun herdr-core--terminal-inactive-p (term)
+  "Return non-nil if TERM is inactive (finished, or shell with no child process).
+Uses `foreground' process info from `hc get' when available, falling back to
+the `agent' field from `hc ls'."
+  (let* ((state (cdr (assoc 'state term)))
+         (fg (cdr (assoc 'foreground term)))
+         (root-pid (cdr (assoc 'pid term))))
+    (cond
+     ((string= state "finished") t)
+     ((and fg (listp fg))
+      (let* ((fg-argv (cdr (assoc 'argv fg)))
+             (fg-argv0 (cond ((vectorp fg-argv)
+                              (and (> (length fg-argv) 0) (aref fg-argv 0)))
+                             ((listp fg-argv) (car fg-argv))))
+             (fg-name (herdr-core--normalize-proc-name
+                       (or (cdr (assoc 'name fg)) fg-argv0)))
+             (fg-pid (cdr (assoc 'pid fg))))
+        (and fg-name
+             (member fg-name herdr-core--shell-names)
+             (or (null root-pid) (null fg-pid) (equal fg-pid root-pid))
+             t)))
+     (t
+      (let ((agent (herdr-core--normalize-proc-name (cdr (assoc 'agent term)))))
+        (and agent (member agent herdr-core--shell-names) t))))))
+
+(defun herdr-core--sidebar-inactive-count ()
+  "Return the number of inactive sessions currently cached."
+  (let ((count 0))
+    (dolist (term herdr-core--terminals-cache)
+      (when (herdr-core--terminal-inactive-p
+             (herdr-core--merge-terminal-detail term))
+        (setq count (1+ count))))
+    count))
+
 (defun herdr-core--format-status (status)
   "Return a cons cell of (EMOJI . FACE) for OSC 7501 STATUS."
   (let ((s (if (symbolp status) (symbol-name status) (or status ""))))
@@ -789,6 +852,7 @@ In `ghostel' copy/emacs read-only mode, falls back to Emacs scrolling."
     (define-key map (kbd "C-g") #'keyboard-quit)
     (define-key map (kbd "C-x k") #'herdr-core-buffer-kill-terminal)
     (define-key map (kbd "C-c C-s") #'herdr-core-toggle-sidebar-focus)
+    (define-key map (kbd "H-M-c") #'herdr-core-toggle-sidebar-focus)
     (define-key map (kbd "C-x h") #'herdr-core-focus-sidebar)
     (define-key map (kbd "C-x <left>") #'herdr-core-focus-sidebar)
     (define-key map (kbd "C-x n") #'herdr-core-next-session)
@@ -940,6 +1004,22 @@ DIRECTION-LABEL is used in the status message (e.g. \"right\" or \"bottom\")."
   (interactive)
   (herdr-core--split-terminal #'split-window-below "bottom"))
 
+(defun herdr-core--delete-terminal (tid)
+  "Kill and remove `hc' terminal TID, killing its Emacs buffer if open.
+Returns non-nil if TID was the previously focused terminal."
+  (call-process herdr-core-executable nil nil nil "kill" tid)
+  (ignore-errors
+    (call-process herdr-core-executable nil nil nil "rm" tid))
+  (remhash tid herdr-core--terminal-details-cache)
+  (let* ((buf (herdr-core--find-terminal-buffer tid))
+         (was-focused (and herdr-core--focused-terminal-id
+                           (string= herdr-core--focused-terminal-id tid))))
+    (when was-focused
+      (setq herdr-core--focused-terminal-id nil))
+    (when (buffer-live-p buf)
+      (kill-buffer buf))
+    was-focused))
+
 (defun herdr-core-buffer-kill-terminal ()
   "Kill the `hc' terminal attached to the current buffer (or at point in sidebar)."
   (interactive)
@@ -947,17 +1027,9 @@ DIRECTION-LABEL is used in the status message (e.g. \"right\" or \"bottom\")."
     (if (not tid)
         (user-error "No active herdr-core terminal found")
       (when (y-or-n-p (format "Kill herdr-core terminal %s? " tid))
-        (call-process herdr-core-executable nil nil nil "kill" tid)
-        (ignore-errors
-          (call-process herdr-core-executable nil nil nil "rm" tid))
         (let* ((buf (herdr-core--find-terminal-buffer tid))
                (buf-win (and (buffer-live-p buf) (get-buffer-window buf t)))
-               (was-focused (and herdr-core--focused-terminal-id
-                                 (string= herdr-core--focused-terminal-id tid))))
-          (when was-focused
-            (setq herdr-core--focused-terminal-id nil))
-          (when (buffer-live-p buf)
-            (kill-buffer buf))
+               (was-focused (herdr-core--delete-terminal tid)))
           (let* ((terms (herdr-core-terminal-list))
                  (next-tid (and terms (cdr (assoc 'address (car terms))))))
             (when (and was-focused next-tid)
@@ -967,6 +1039,62 @@ DIRECTION-LABEL is used in the status message (e.g. \"right\" or \"bottom\")."
             (herdr-core-sidebar-refresh)))
         (message "Herdr Core: Killed terminal %s." tid)))))
 
+;;;###autoload
+(defun herdr-core-sidebar-kill-inactive (&optional no-confirm)
+  "Identify and delete all inactive `herdr-core' sessions.
+A session is considered inactive when it has finished or its shell has no
+foreground child process running.  When NO-CONFIRM is non-nil (or called
+with prefix arg), skip the confirmation prompt."
+  (interactive "P")
+  (let* ((terms (herdr-core-terminal-list t))
+         (inactive nil))
+    (dolist (t-item terms)
+      (let* ((addr (cdr (assoc 'address t-item)))
+             (full (or (and addr (herdr-core-terminal-get addr)) t-item)))
+        (when (and addr (herdr-core--terminal-inactive-p full))
+          (push (cons addr full) inactive))))
+    (setq inactive (nreverse inactive))
+    (if (null inactive)
+        (message "Herdr Core: No inactive sessions found.")
+      (let* ((count (length inactive))
+             (preview-items (seq-take inactive 5))
+             (labels (mapcar (lambda (pair)
+                               (let* ((addr (car pair))
+                                      (term (cdr pair))
+                                      (label (or (herdr-core--terminal-label term 'role)
+                                                 (cdr (assoc 'name term))
+                                                 (herdr-core--terminal-project term))))
+                                 (format "%s (%s)" addr label)))
+                             preview-items))
+             (summary (concat (string-join labels ", ")
+                              (if (> count 5)
+                                  (format ", +%d more" (- count 5))
+                                ""))))
+        (when (or no-confirm
+                  (y-or-n-p (format "Kill %d inactive session(s) [%s]? "
+                                    count summary)))
+          (let ((focused-buf-win
+                 (when-let* ((fid herdr-core--focused-terminal-id)
+                             (fbuf (herdr-core--find-terminal-buffer fid)))
+                   (and (buffer-live-p fbuf) (get-buffer-window fbuf t))))
+                (any-was-focused nil))
+            (dolist (pair inactive)
+              (when (herdr-core--delete-terminal (car pair))
+                (setq any-was-focused t)))
+            (let* ((remaining (herdr-core-terminal-list))
+                   (next-tid (and remaining (cdr (assoc 'address (car remaining))))))
+              (when (and any-was-focused next-tid)
+                (setq herdr-core--focused-terminal-id next-tid)
+                (when (and focused-buf-win (window-live-p focused-buf-win))
+                  (herdr-core--ensure-terminal-buffer next-tid nil focused-buf-win t)))
+              (herdr-core-sidebar-refresh t)
+              (when-let* ((sbuf (get-buffer "*herdr-core-sidebar*"))
+                          (swin (get-buffer-window sbuf t)))
+                (when (and herdr-core-sidebar-fit-on-focus
+                           (eq swin (selected-window)))
+                  (herdr-core-sidebar-fit-width swin))))
+            (message "Herdr Core: Killed %d inactive session(s)." count)))))))
+
 ;; --- Option A Sidebar UI (*herdr-core-sidebar*) ---
 
 (defvar herdr-core-sidebar-mode-map
@@ -975,6 +1103,7 @@ DIRECTION-LABEL is used in the status message (e.g. \"right\" or \"bottom\")."
     (define-key map (kbd "<right>") #'herdr-core-sidebar-visit)
     (define-key map (kbd "C-<right>") #'herdr-core-sidebar-visit)
     (define-key map (kbd "C-c C-s") #'herdr-core-toggle-sidebar-focus)
+    (define-key map (kbd "H-M-c") #'herdr-core-toggle-sidebar-focus)
     (define-key map (kbd "M-o") #'herdr-core-toggle-sidebar-focus)
     (define-key map (kbd "l") #'herdr-core-sidebar-visit)
     (define-key map (kbd "SPC") #'herdr-core-sidebar-preview)
@@ -985,13 +1114,18 @@ DIRECTION-LABEL is used in the status message (e.g. \"right\" or \"bottom\")."
     (define-key map (kbd "TAB") #'herdr-core-sidebar-next-session)
     (define-key map (kbd "<up>") #'herdr-core-sidebar-prev-session)
     (define-key map (kbd "C-p") #'herdr-core-sidebar-prev-session)
-    (define-key map (kbd "k") #'herdr-core-sidebar-prev-session)
     (define-key map (kbd "<backtab>") #'herdr-core-sidebar-prev-session)
+    (define-key map (kbd "k") #'herdr-core-sidebar-kill-inactive)
+    (define-key map (kbd "h") #'herdr-core-sidebar-transient)
+    (define-key map (kbd "?") #'herdr-core-sidebar-transient)
+    (define-key map (kbd "H") #'herdr-core-transient)
+    (define-key map (kbd "f") #'herdr-core-sidebar-fit-width)
     (define-key map (kbd "=") #'herdr-core-sidebar-reset-width)
     (define-key map (kbd "g") #'herdr-core-sidebar-refresh)
     (define-key map (kbd "n") #'herdr-core-create-space)
     (define-key map (kbd "c") #'herdr-core-create-space)
     (define-key map (kbd "+") #'herdr-core-create-space)
+    (define-key map (kbd "m") #'herdr-core-prompt-open)
     (define-key map (kbd "r") #'herdr-core-rename-focused-agent)
     (define-key map (kbd "x") #'herdr-core-buffer-kill-terminal)
     (define-key map (kbd "d") #'herdr-core-buffer-kill-terminal)
@@ -1017,8 +1151,44 @@ DIRECTION-LABEL is used in the status message (e.g. \"right\" or \"bottom\")."
         window-size-fixed nil)
   (setq-local window-min-width herdr-core-sidebar-min-width)
   (add-hook 'window-size-change-functions #'herdr-core--enforce-sidebar-width)
+  (add-hook 'window-selection-change-functions
+            #'herdr-core--sidebar-on-selection-change nil t)
   (add-hook 'kill-buffer-hook #'herdr-core--sidebar-on-kill nil t)
   (hl-line-mode 1))
+
+;;;###autoload
+(transient-define-prefix herdr-core-sidebar-transient ()
+  "Transient menu for `*herdr-core-sidebar*' commands."
+  [:description
+   (lambda ()
+     (concat (propertize "Herdr Core Sidebar" 'face 'transient-heading) "\n"))
+   ["Sessions"
+    ("n" "New Session / Space"    herdr-core-create-space)
+    ("d" "Delete Session"         herdr-core-buffer-kill-terminal)
+    ("k" "Kill Inactive Shells"   herdr-core-sidebar-kill-inactive
+     :description (lambda ()
+                    (let ((n (herdr-core--sidebar-inactive-count)))
+                      (if (> n 0)
+                          (format "Kill Inactive Shells (%d)" n)
+                        "Kill Inactive Shells"))))
+    ("r" "Rename Role"            herdr-core-rename-focused-agent)
+    ("R" "Resurrect Sessions"     herdr-core-resurrect)]
+   ["Navigate & View"
+    ("RET" "Visit Terminal"       herdr-core-sidebar-visit)
+    ("SPC" "Preview Terminal"     herdr-core-sidebar-preview)
+    ("m"   "Open Prompt"          herdr-core-prompt-open)
+    ("f"   "Fit Sidebar Width"    herdr-core-sidebar-fit-width)
+    ("="   "Reset Sidebar Width"  herdr-core-sidebar-reset-width)
+    ("g"   "Refresh"              herdr-core-sidebar-refresh)
+    ("q"   "Toggle Command Center" herdr-core-toggle)]
+   ["Artifacts & More"
+    ("p" "Terminal Artifacts"     herdr-core-agy-browse-focused-terminal)
+    ("a" "Project Artifacts"      herdr-core-sidebar-browse-artifacts)
+    ("A" "All Artifacts"          herdr-core-agy-browse-all)
+    ("u" "Browse Rules"           herdr-core-agy-browse-rules)
+    ("O" "Polish Report"          herdr-core-polish-open-report
+     :if (lambda () (fboundp 'herdr-core-polish-open-report)))
+    ("H" "Main Herdr Core Menu"   herdr-core-transient)]])
 
 (defun herdr-core-sidebar-browse-artifacts ()
   "Open `*herdr-core-artifacts*' scoped to the terminal or project under point."
@@ -1125,7 +1295,9 @@ DIRECTION-LABEL is used in the status message (e.g. \"right\" or \"bottom\")."
                     (herdr-core--display-sidebar)))))
     (when (and win (window-live-p win))
       (select-frame-set-input-focus (window-frame win))
-      (select-window win))))
+      (select-window win)
+      (when herdr-core-sidebar-fit-on-focus
+        (herdr-core-sidebar-fit-width win)))))
 
 ;;;###autoload
 (defun herdr-core-toggle-sidebar-focus ()
@@ -1185,10 +1357,14 @@ DIRECTION-LABEL is used in the status message (e.g. \"right\" or \"bottom\")."
                               (not (string-empty-p session-title))
                               session-title))))
 
-(defun herdr-core--sidebar-title-face (focused status)
-  "Return face spec for a sidebar terminal title given FOCUSED and STATUS."
+(defun herdr-core--sidebar-title-face (focused status &optional inactive)
+  "Return sidebar title face spec for FOCUSED, STATUS, and INACTIVE."
   (let ((working (string= status "working")))
     (cond
+     ((and focused inactive)
+      '(herdr-core-sidebar-active-terminal-face
+        herdr-core-sidebar-inactive-terminal-face))
+     (inactive 'herdr-core-sidebar-inactive-terminal-face)
      ((and focused working)
       '(herdr-core-sidebar-active-terminal-face
         herdr-core-sidebar-working-terminal-face))
@@ -1219,8 +1395,11 @@ DIRECTION-LABEL is used in the status message (e.g. \"right\" or \"bottom\")."
               (dolist (t-item proj-terms)
                 (let* ((addr (cdr (assoc 'address t-item)))
                        (full (herdr-core--merge-terminal-detail t-item))
+                       (inactive (herdr-core--terminal-inactive-p full))
                        (status (herdr-core--effective-status full))
-                       (fmt (herdr-core--format-status status))
+                       (fmt (if inactive
+                                '("○" . shadow)
+                              (herdr-core--format-status status)))
                        (icon (car fmt))
                        (face (cdr fmt))
                        (focused (and herdr-core--focused-terminal-id
@@ -1238,7 +1417,8 @@ DIRECTION-LABEL is used in the status message (e.g. \"right\" or \"bottom\")."
                                       (propertize "• " 'face 'success 'herdr-core-focus-dot t)
                                     "")
                                   (propertize disp
-                                              'face (herdr-core--sidebar-title-face focused status)
+                                              'face (herdr-core--sidebar-title-face
+                                                     focused status inactive)
                                               'herdr-core-disp-label t)))
                   (put-text-property line-start (1- (point)) 'herdr-core-entry-head addr)
                   (when branch
@@ -1252,9 +1432,11 @@ DIRECTION-LABEL is used in the status message (e.g. \"right\" or \"bottom\")."
                    `(herdr-core-address ,addr
                      herdr-core-project ,proj
                      herdr-core-status ,status
-                     help-echo ,(format "RET / mouse-1: Focus %s%s | up/down: Switch session"
+                     herdr-core-inactive ,inactive
+                     help-echo ,(format "RET / mouse-1: Focus %s%s%s | h: menu | k: kill inactive"
                                         addr
-                                        (if branch (format " [%s]" branch) ""))))
+                                        (if branch (format " [%s]" branch) "")
+                                        (if inactive " [inactive shell]" ""))))
                   ;; Exclude trailing newline so adjacent entries don't merge `mouse-face'.
                   (put-text-property line-start (1- (point)) 'mouse-face 'highlight)))
               (insert "\n")))))
@@ -1270,22 +1452,72 @@ DIRECTION-LABEL is used in the status message (e.g. \"right\" or \"bottom\")."
         (when (and win (window-live-p win))
           (set-window-point win (point)))))))
 
+(defun herdr-core--sidebar-longest-line-width (buf &optional win)
+  "Return the display column width needed to show the longest line in BUF.
+When WIN is a live window on a graphical display, pixel measurement via
+`window-text-pixel-size' is also considered to account for wide glyphs
+and scaled faces."
+  (with-current-buffer buf
+    (let ((max-cols 0))
+      (save-excursion
+        (goto-char (point-min))
+        (while (not (eobp))
+          (let ((w (string-width (buffer-substring-no-properties
+                                  (line-beginning-position)
+                                  (line-end-position)))))
+            (when (> w max-cols)
+              (setq max-cols w)))
+          (forward-line 1)))
+      (when (and win (window-live-p win) (display-graphic-p (window-frame win)))
+        (let* ((cw (frame-char-width (window-frame win)))
+               (px (ignore-errors
+                     (car (window-text-pixel-size win (point-min) (point-max) t)))))
+          (when (and px cw (> cw 0))
+            (setq max-cols (max max-cols (ceiling (/ (float px) cw)))))))
+      max-cols)))
+
 ;;;###autoload
-(defun herdr-core-sidebar-reset-width (&optional width)
-  "Reset `*herdr-core-sidebar*' window width to WIDTH or default."
+(defun herdr-core-sidebar-fit-width (&optional win)
+  "Resize `*herdr-core-sidebar*' window WIN to fit its longest line."
+  (interactive)
+  (let* ((buf (get-buffer "*herdr-core-sidebar*"))
+         (win (or win (and buf (get-buffer-window buf t)))))
+    (when (and buf (buffer-live-p buf) win (window-live-p win))
+      (let* ((content-width (+ (herdr-core--sidebar-longest-line-width buf win) 2))
+             (min-w (max herdr-core-sidebar-min-width herdr-core-sidebar-width))
+             (frame-cap (max min-w (/ (frame-width (window-frame win)) 2)))
+             (max-w (if herdr-core-sidebar-max-width
+                        (min herdr-core-sidebar-max-width frame-cap)
+                      frame-cap))
+             (target (max min-w (min max-w content-width))))
+        (herdr-core-sidebar-reset-width target win)))))
+
+(defun herdr-core--sidebar-on-selection-change (win)
+  "Handle focus changes for sidebar window WIN."
+  (when (and herdr-core-sidebar-fit-on-focus
+             (window-live-p win)
+             (eq win (selected-window)))
+    (herdr-core-sidebar-fit-width win)))
+
+;;;###autoload
+(defun herdr-core-sidebar-reset-width (&optional width win)
+  "Reset `*herdr-core-sidebar*' window width to WIDTH or default.
+When WIN is non-nil, resize that specific window."
   (interactive)
   (let* ((target (max herdr-core-sidebar-min-width
                       (or width herdr-core-sidebar-width)))
          (buf (get-buffer "*herdr-core-sidebar*"))
-         (win (and buf (get-buffer-window buf t))))
+         (win (or win (and buf (get-buffer-window buf t)))))
     (when (and win (window-live-p win))
-      (with-current-buffer buf
+      (with-current-buffer (window-buffer win)
         (setq-local window-size-fixed nil)
         (setq-local window-min-width herdr-core-sidebar-min-width))
-      (let ((delta (- target (window-width win))))
-        (when (and (/= delta 0)
-                   (window-resizable win delta t t))
-          (ignore-errors (window-resize win delta t t))))
+      (let* ((herdr-core--enforcing-sidebar-width t)
+             (delta (- target (window-width win)))
+             (clamped (and (/= delta 0)
+                           (window-resizable win delta t t))))
+        (when (and clamped (/= clamped 0))
+          (ignore-errors (window-resize win clamped t t))))
       (window-preserve-size win t t))))
 
 (defun herdr-core--enforce-sidebar-width (&optional frame)
@@ -1330,10 +1562,12 @@ DIRECTION-LABEL is used in the status message (e.g. \"right\" or \"bottom\")."
                                           line-end)))
                        (focused (and herdr-core--focused-terminal-id
                                      (string= addr herdr-core--focused-terminal-id)))
-                       (status (get-text-property (point) 'herdr-core-status)))
+                       (status (get-text-property (point) 'herdr-core-status))
+                       (inactive (get-text-property (point) 'herdr-core-inactive)))
                   (when disp-start
                     (put-text-property disp-start disp-end 'face
-                                       (herdr-core--sidebar-title-face focused status))
+                                       (herdr-core--sidebar-title-face
+                                        focused status inactive))
                     (when focused
                       (let ((props (text-properties-at disp-start)))
                         (goto-char disp-start)
@@ -2360,6 +2594,7 @@ terminal is still live, it is offered as the default; otherwise
     (define-key map (kbd "C-c H R") #'herdr-core-resurrect)
     (define-key map (kbd "C-c H i") #'herdr-core-agy-import-recent-output-to-buffer)
     (define-key map (kbd "C-c H I") #'herdr-core-agy-import-recent-output)
+    (define-key map (kbd "H-M-c") #'herdr-core-toggle-sidebar-focus)
     map)
   "Keymap for `herdr-core-mode' (`C-c H' prefix).")
 

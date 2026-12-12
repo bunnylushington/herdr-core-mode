@@ -691,5 +691,161 @@
         (should (eq (get-text-property (match-beginning 0) 'face)
                     'herdr-core-sidebar-terminal-face))))))
 
+(ert-deftest herdr-core-test-toggle-sidebar-focus-binding ()
+  "Verify `H-M-c' is bound to `herdr-core-toggle-sidebar-focus' across herdr-core maps."
+  (should (eq (lookup-key herdr-core-mode-map (kbd "H-M-c"))
+              #'herdr-core-toggle-sidebar-focus))
+  (should (eq (lookup-key herdr-core-terminal-mode-map (kbd "H-M-c"))
+              #'herdr-core-toggle-sidebar-focus))
+  (should (eq (lookup-key herdr-core-sidebar-mode-map (kbd "H-M-c"))
+              #'herdr-core-toggle-sidebar-focus))
+  (with-temp-buffer
+    (herdr-core-mode 1)
+    (should (eq (key-binding (kbd "H-M-c")) #'herdr-core-toggle-sidebar-focus)))
+  (with-temp-buffer
+    (setq-local herdr-core--buffer-terminal-id "t1")
+    (herdr-core--setup-terminal-buffer-keys)
+    (should (eq (key-binding (kbd "H-M-c")) #'herdr-core-toggle-sidebar-focus)))
+  (with-temp-buffer
+    (herdr-core-sidebar-mode)
+    (should (eq (key-binding (kbd "H-M-c")) #'herdr-core-toggle-sidebar-focus))))
+
+(ert-deftest herdr-core-test-sidebar-fit-width-on-focus ()
+  "Verify sidebar measures longest line and resizes to fit when focused."
+  (let ((buf (get-buffer-create "*herdr-core-sidebar*"))
+        (herdr-core-sidebar-width 28)
+        (herdr-core-sidebar-min-width 24)
+        (herdr-core-sidebar-max-width 80)
+        (herdr-core-sidebar-fit-on-focus t)
+        (resized-targets nil))
+    (unwind-protect
+        (with-current-buffer buf
+          (herdr-core-sidebar-mode)
+          ;; Buffer-local selection-change hook is installed by the mode
+          (should (memq #'herdr-core--sidebar-on-selection-change
+                        window-selection-change-functions))
+          (let ((inhibit-read-only t))
+            (erase-buffer)
+            (insert " Herdr Core\n")
+            (insert "     ⎇ feat/issue-618-ibmi-validation-boot-flashcopy\n")
+            (insert "  💤 dev (t1)\n"))
+          (should (= (herdr-core--sidebar-longest-line-width buf) 52))
+          (cl-letf (((symbol-function 'window-live-p) (lambda (_) t))
+                    ((symbol-function 'window-frame) (lambda (_) 'fake-frame))
+                    ((symbol-function 'display-graphic-p) (lambda (&rest _) nil))
+                    ((symbol-function 'frame-width) (lambda (&rest _) 200))
+                    ((symbol-function 'herdr-core-sidebar-reset-width)
+                     (lambda (width &optional _win) (push width resized-targets))))
+            ;; Focusing the sidebar window resizes to longest line + 2 padding (54)
+            (let ((fake-win 'fake-sidebar-win))
+              (cl-letf (((symbol-function 'selected-window) (lambda () fake-win)))
+                (herdr-core--sidebar-on-selection-change fake-win))
+              (should (equal resized-targets '(54)))
+              ;; Deselecting the sidebar window does not trigger fit
+              (cl-letf (((symbol-function 'selected-window) (lambda () 'other-win)))
+                (herdr-core--sidebar-on-selection-change fake-win))
+              (should (equal resized-targets '(54)))
+              ;; Very long lines are clamped to `herdr-core-sidebar-max-width'
+              (let ((inhibit-read-only t))
+                (goto-char (point-max))
+                (insert (make-string 120 ?x) "\n"))
+              (cl-letf (((symbol-function 'selected-window) (lambda () fake-win)))
+                (herdr-core--sidebar-on-selection-change fake-win))
+              (should (equal (car resized-targets) 80))
+              ;; Short buffers never shrink below `herdr-core-sidebar-width'
+              (let ((inhibit-read-only t))
+                (erase-buffer)
+                (insert " short\n"))
+              (cl-letf (((symbol-function 'selected-window) (lambda () fake-win)))
+                (herdr-core--sidebar-on-selection-change fake-win))
+              (should (equal (car resized-targets) 28)))))
+      (when (buffer-live-p buf)
+        (kill-buffer buf)))))
+
+(ert-deftest herdr-core-test-inactive-detection-and-sidebar-kill ()
+  "Verify inactive shell detection, sidebar rendering, keymap, and bulk deletion."
+  ;; Inactive detection matrix
+  (should (herdr-core--terminal-inactive-p
+           '((address . "t1") (state . "live") (pid . 100)
+             (foreground . ((name . "zsh") (pid . 100) (argv . ["/bin/zsh" "-l"]))))))
+  (should (herdr-core--terminal-inactive-p
+           '((address . "t2") (state . "live") (pid . 101)
+             (foreground . ((name . "-bash") (pid . 101))))))
+  (should (herdr-core--terminal-inactive-p
+           '((address . "t3") (state . "finished"))))
+  (should (herdr-core--terminal-inactive-p
+           '((address . "t4") (state . "live") (agent . "zsh"))))
+  ;; Active cases
+  (should-not (herdr-core--terminal-inactive-p
+               '((address . "t5") (state . "live") (pid . 100)
+                 (foreground . ((name . "agy") (pid . 200))))))
+  (should-not (herdr-core--terminal-inactive-p
+               '((address . "t6") (state . "live") (pid . 300)
+                 (foreground . ((name . "honoria") (pid . 300))))))
+  (should-not (herdr-core--terminal-inactive-p
+               '((address . "t7") (state . "live") (pid . 100)
+                 (foreground . ((name . "zsh") (pid . 205))))))
+  (should-not (herdr-core--terminal-inactive-p
+               '((address . "t8") (state . "live") (agent . "antigravity"))))
+  ;; Sidebar keymap bindings
+  (should (eq (lookup-key herdr-core-sidebar-mode-map (kbd "k"))
+              #'herdr-core-sidebar-kill-inactive))
+  (should (eq (lookup-key herdr-core-sidebar-mode-map (kbd "h"))
+              #'herdr-core-sidebar-transient))
+  (should (eq (lookup-key herdr-core-sidebar-mode-map (kbd "?"))
+              #'herdr-core-sidebar-transient))
+  (should (eq (lookup-key herdr-core-sidebar-mode-map (kbd "f"))
+              #'herdr-core-sidebar-fit-width))
+  (should (eq (lookup-key herdr-core-sidebar-mode-map (kbd "m"))
+              #'herdr-core-prompt-open))
+  ;; Sidebar renders inactive shells with ○ and inactive face
+  (let ((terms '(((address . "t1")
+                  (name . "active-agent")
+                  (state . "live")
+                  (status . "done")
+                  (pid . 100)
+                  (foreground . ((name . "agy") (pid . 200)))
+                  (labels . ((project . "factotum"))))
+                 ((address . "t2")
+                  (name . "idle-shell")
+                  (state . "live")
+                  (pid . 101)
+                  (foreground . ((name . "zsh") (pid . 101)))
+                  (labels . ((project . "factotum"))))))
+        (herdr-core--focused-terminal-id "t1"))
+    (cl-letf (((symbol-function 'herdr-core-agy-get-terminal-title) (lambda (_term) nil))
+              ((symbol-function 'herdr-core--git-branch) (lambda (_dir) nil)))
+      (with-temp-buffer
+        (rename-buffer "*herdr-core-sidebar*" t)
+        (herdr-core-sidebar-mode)
+        (herdr-core--render-sidebar-buffer (current-buffer) terms)
+        (goto-char (point-min))
+        (should (search-forward "○ idle-shell (t2)" nil t))
+        (search-backward "idle-shell")
+        (should (eq (get-text-property (point) 'face)
+                    'herdr-core-sidebar-inactive-terminal-face))
+        (should (get-text-property (point) 'herdr-core-inactive)))))
+  ;; `herdr-core-sidebar-kill-inactive' deletes only inactive terminals
+  (let ((deleted nil)
+        (refreshed nil)
+        (details '(("t1" . ((address . "t1") (name . "active") (state . "live") (pid . 100)
+                            (foreground . ((name . "agy") (pid . 200)))))
+                   ("t2" . ((address . "t2") (name . "shell-a") (state . "live") (pid . 101)
+                            (foreground . ((name . "zsh") (pid . 101)))))
+                   ("t3" . ((address . "t3") (name . "shell-b") (state . "finished"))))))
+    (cl-letf (((symbol-function 'herdr-core-terminal-list)
+               (lambda (&optional _all)
+                 (mapcar #'cdr details)))
+              ((symbol-function 'herdr-core-terminal-get)
+               (lambda (addr) (cdr (assoc addr details))))
+              ((symbol-function 'y-or-n-p) (lambda (_prompt) t))
+              ((symbol-function 'herdr-core--delete-terminal)
+               (lambda (tid) (push tid deleted) nil))
+              ((symbol-function 'herdr-core-sidebar-refresh)
+               (lambda (&optional _force) (setq refreshed t))))
+      (herdr-core-sidebar-kill-inactive)
+      (should (equal (nreverse deleted) '("t2" "t3")))
+      (should refreshed))))
+
 (provide 'herdr-core-test)
 ;;; herdr-core-test.el ends here

@@ -69,6 +69,8 @@ For local development against a clone, add `:local-repo "~/projects/herdr-core-m
 | `herdr-core-executable` | auto-detected `"hc"` | Path or name of the `hc` CLI executable |
 | `herdr-core-use-separate-frame` | `t` | Open Command Center in a dedicated frame |
 | `herdr-core-sidebar-width` | `28` | Target width of `*herdr-core-sidebar*` |
+| `herdr-core-sidebar-fit-on-focus` | `t` | Auto-resize `*herdr-core-sidebar*` to fit its longest line on focus |
+| `herdr-core-sidebar-max-width` | `80` | Max column width when auto-fitting `*herdr-core-sidebar*` |
 | `herdr-core-auto-align-on-tab-select` | `nil` | Auto-align project terminal on `tab-bar` switch |
 | `herdr-core-prompt-draft-file` | `~/.emacs.d/herdr-core-prompt-draft.md` | Base path for per-terminal prompt drafts |
 | `herdr-core-sessions-file` | `~/.config/herdr-core/emacs-sessions.json` | Session persistence path for `herdr-core-resurrect` |
@@ -85,6 +87,7 @@ For local development against a clone, add `:local-repo "~/projects/herdr-core-m
   - `C-c H w` / `C-c H >` — `herdr-core-review-changes` / `herdr-core-handoff-to-terminal`
   - `C-c H s` / `C-c H p` — `herdr-core-send-region` / `herdr-core-paste`
   - `C-c H R` — `herdr-core-resurrect`
+  - `H-M-c` — `herdr-core-toggle-sidebar-focus`
 - **Honoria Workflows (`herdr-core-honoria`, only registered when `honoria` is installed)**:
   - `C-c H P` — `herdr-core-plan-issue` (plan GitHub issue in a worktree)
   - `C-c H W` — `herdr-core-review-pr` (review GitHub PR in a detached worktree)
@@ -96,14 +99,17 @@ For local development against a clone, add `:local-repo "~/projects/herdr-core-m
 - **Inside `*hc:...*` terminal buffers**:
   - `C-g` — standard Emacs `keyboard-quit` (use `C-q C-g` to send literal `Ctrl+G` to the terminal)
   - `C-c C-p` — `herdr-core-prompt-open`
-  - `C-c C-s` / `M-o` — `herdr-core-toggle-sidebar-focus`
+  - `C-c C-s` / `M-o` / `H-M-c` — `herdr-core-toggle-sidebar-focus`
   - `C-x n` / `C-x p` — next / previous session
   - `C-x k` — kill terminal
   - `C-x 2` / `C-x 3` — standard Emacs window splits (pass through)
   - `<prior>` / `<next>` (Page Up / Page Down) — forwarded directly to `ghostel`/`hc` (overrides global scroll minor modes when live)
 - **Inside `*herdr-core-sidebar*`**:
-  - `RET` / `l` / `SPC` — visit / preview terminal
-  - `n` / `c` / `+` — create space; `r` — rename role; `x` / `d` — kill
+  - `h` / `?` — open sidebar transient menu (`herdr-core-sidebar-transient`); `H` — open main `herdr-core-transient`
+  - `RET` / `l` / `SPC` — visit / preview terminal; `m` — open multi-line prompt
+  - `n` / `c` / `+` — create space; `r` — rename role; `x` / `d` — kill session at point
+  - `k` — identify and delete all inactive sessions (bare shells with no running process, marked with dimmed `○`)
+  - `f` / `=` — fit sidebar width to longest line / reset width to default; `g` — refresh
   - `p` / `a` / `A` — browse terminal / project / all artifacts
   - `u` — browse `GEMINI.md` / `AGENTS.md` rules; `R` — resurrect sessions
   - `O` — open polish report for selected terminal or pick from saved runs (when `honoria` is installed)
